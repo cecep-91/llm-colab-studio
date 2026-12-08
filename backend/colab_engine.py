@@ -1596,6 +1596,7 @@ try:
             f for f in api.list_repo_files(cfg["model"])
             if f.lower().endswith(".gguf")
             and "mmproj" not in os.path.basename(f).lower()
+            and not re.search(r"(?:^|/)(?:lora|loras|adapter|adapters)/|(?:^|[-_.])lora(?:[-_.]|\\.gguf$)", f, re.IGNORECASE)
             and not f.startswith(("/", "-"))
             and ".." not in f
         ]

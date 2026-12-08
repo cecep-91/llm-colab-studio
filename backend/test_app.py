@@ -66,6 +66,7 @@ from backend.colab_engine import (  # noqa: E402
 )
 from backend.concurrency import calculate_concurrency  # noqa: E402
 from backend.db import User, async_session_maker  # noqa: E402
+from backend.hf_inspector import _collect_gguf_quants, sanitize_model_meta  # noqa: E402
 
 
 class ConcurrencyAndEngineTests(unittest.TestCase):
@@ -91,7 +92,7 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
         )
         self.assertEqual(g4_fp8["recommended_seqs"], 6)
 
-        # A100-80GB + Qwen4-35B-A3B Heretic MoE @ 131,072 -> fits with high MoE decode speed
+        # A100-80GB + Qwen4-35B-A3B Heretic MoE @ 131,072 -> fits with calibrated MoE decode speed
         a100_q4_moe = calculate_concurrency(
             model_id="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
             max_model_len=131072,
@@ -99,7 +100,8 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
         )
         self.assertTrue(a100_q4_moe["known"])
         self.assertGreaterEqual(a100_q4_moe["recommended_seqs"], 4)
-        self.assertGreater(a100_q4_moe["token_speed_estimate"]["decode_tps_high"], 100.0)
+        self.assertGreater(a100_q4_moe["token_speed_estimate"]["decode_tps_high"], 45.0)
+        self.assertLess(a100_q4_moe["token_speed_estimate"]["decode_tps_high"], 95.0)
 
         # A100-80GB + OrcaRouter 27B FP8 (gated) @ 262,144 -> known profile (2 users BF16 KV)
         a100_orca = calculate_concurrency(
@@ -130,6 +132,106 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
         parsed = parse_sessions_output(raw)
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["name"], "llm-studio")
+
+    def test_gguf_lora_and_legacy_v1_filtering_and_llama_concurrency_caps(self):
+        siblings = [
+            {"rfilename": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size": int(20 * 1024**3)},
+            {"rfilename": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "size": int(13.75 * 1024**3)},
+            {"rfilename": "v1/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size": int(20 * 1024**3)},
+            {"rfilename": "v1/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "size": int(13.75 * 1024**3)},
+            {"rfilename": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "size": int(35 * 1024**3)},
+            {"rfilename": "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf", "size": int(23.01 * 1024**3)},
+            {"rfilename": "lora/Qwen4-35B-A3B-Heretic-v2-LoRA.gguf", "size": int(0.19 * 1024**3)},
+            {"rfilename": "v1/lora/Qwen4-35B-A3B-Heretic-LoRA.gguf", "size": int(0.13 * 1024**3)},
+            {"rfilename": "mmproj-F16.gguf", "size": int(0.5 * 1024**3)},
+        ]
+        quants, mmproj, warnings = _collect_gguf_quants(siblings)
+        self.assertEqual(warnings, [])
+        self.assertEqual(mmproj, ["mmproj-F16.gguf"])
+        quant_tags = [q["quant"] for q in quants]
+        self.assertEqual(quant_tags, ["UD-Q4_K_XL", "UD-Q8_K_XL"])
+        self.assertFalse(any("lora" in q["primary_file"].lower() for q in quants))
+        self.assertFalse(any(q["primary_file"].startswith("v1/") for q in quants))
+
+        # sanitize_model_meta also strips legacy LoRA & v1/ entries from pre-existing DB configs
+        cleaned_legacy = sanitize_model_meta(
+            {
+                "verified": True,
+                "model_id": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+                "format": "gguf",
+                "gguf_quants": [
+                    {"quant": "UD-Q4_K_XL", "primary_file": "Qwen4-UD-Q4_K_XL-00001-of-00002.gguf", "size_gib": 33.75},
+                    {"quant": "UD-Q4_K_XL", "primary_file": "v1/Qwen4-UD-Q4_K_XL-00001-of-00002.gguf", "size_gib": 33.75},
+                    {"quant": "GGUF", "primary_file": "lora/Qwen4-LoRA.gguf", "size_gib": 0.19},
+                ],
+            }
+        )
+        self.assertIsNotNone(cleaned_legacy)
+        self.assertEqual([q["primary_file"] for q in cleaned_legacy["gguf_quants"]], ["Qwen4-UD-Q4_K_XL-00001-of-00002.gguf"])
+
+        mock_meta = {
+            "verified": True,
+            "model_id": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+            "format": "gguf",
+            "arch_known": True,
+            "gguf_quants": quants,
+            "kv_params": {
+                "num_hidden_layers": 40,
+                "full_attention_layers": 10,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "linear_state_gib_per_seq": 0.15,
+                "is_moe": True,
+                "active_param_ratio": 0.086,
+            },
+        }
+        q8_g4 = calculate_concurrency(
+            model_id=mock_meta["model_id"],
+            max_model_len=262144,
+            gpu_name_or_tier="G4",
+            engine="llama_cpp",
+            model_meta=mock_meta,
+            gguf_quant="UD-Q8_K_XL",
+            kv_cache_dtype="q8_0",
+            enable_ram_offload=True,
+        )
+        self.assertTrue(q8_g4["known"])
+        self.assertLessEqual(q8_g4["recommended_seqs"], 4)
+        self.assertGreaterEqual(q8_g4["token_speed_estimate"]["decode_tps_low"], 25.0)
+        self.assertLessEqual(q8_g4["token_speed_estimate"]["decode_tps_high"], 65.0)
+        self.assertEqual(q8_g4["by_gpu"]["L4"], 0)
+        self.assertEqual(q8_g4["by_gpu"]["T4"], 0)
+
+        q4_no_off = calculate_concurrency(
+            model_id=mock_meta["model_id"],
+            max_model_len=262144,
+            gpu_name_or_tier="G4",
+            engine="llama_cpp",
+            model_meta=mock_meta,
+            gguf_quant="UD-Q4_K_XL",
+            kv_cache_dtype="q8_0",
+            enable_ram_offload=False,
+        )
+        q4_with_off = calculate_concurrency(
+            model_id=mock_meta["model_id"],
+            max_model_len=262144,
+            gpu_name_or_tier="G4",
+            engine="llama_cpp",
+            model_meta=mock_meta,
+            gguf_quant="UD-Q4_K_XL",
+            kv_cache_dtype="q8_0",
+            enable_ram_offload=True,
+        )
+        self.assertEqual(q4_no_off["by_gpu"]["L4"], 0)
+        self.assertEqual(q4_with_off["by_gpu"]["L4"], 1)
+
+        llama_code = build_remote_llama_launch_code(
+            model=mock_meta["model_id"],
+            served_name="qwen4",
+            max_num_seqs=4,
+            cfg={"max_model_len": 262144},
+        )
+        self.assertIn("lora|loras|adapter|adapters", llama_code)
 
 
 class ApiAuthAndSecurityTests(unittest.TestCase):

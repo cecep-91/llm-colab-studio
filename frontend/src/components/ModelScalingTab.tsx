@@ -893,7 +893,7 @@ export function ModelScalingTab({
     const finalExtraLlama =
       parsedOverride?.engine === "llama_cpp" ? parsedOverride.extra_args.trim() : extraLlamaArgs.trim();
     const finalGpuChain: GpuTier[] =
-      finalEngine === "llama_cpp"
+      finalEngine === "llama_cpp" || showMidGpuTiers
         ? gpuChain
         : (() => {
             const highOnly = gpuChain.filter((g) => g === "G4" || g === "H100" || g === "A100");
@@ -986,9 +986,6 @@ export function ModelScalingTab({
   const llamaCacheV = getExtraFlagValue("llama_cpp", extraLlamaArgs, "--cache-type-v") || "q8_0";
   const llamaReasoningFmt = getExtraFlagValue("llama_cpp", extraLlamaArgs, "--reasoning-format") || "auto";
   const llamaJinja = hasExtraBoolFlag("llama_cpp", extraLlamaArgs, "--jinja");
-
-  const gpuChainOptions: GpuTier[] =
-    engine === "llama_cpp" || showMidGpuTiers ? ["G4", "H100", "A100", "L4", "T4"] : ["G4", "H100", "A100"];
 
   const ramOffload = preview.ram_offload;
   const tokenSpeed = preview.token_speed_estimate;
@@ -1520,7 +1517,9 @@ export function ModelScalingTab({
               <div className="text-xs font-medium">Context Window per Session</div>
               <div className="text-xs text-muted-foreground">
                 {isPreviewKnown && preview.kv_per_session_gib != null
-                  ? `Each session reserves ${preview.kv_per_session_gib} GiB of KV cache at full length.`
+                  ? engine === "llama_cpp"
+                    ? `llama-server shares --ctx-size across --parallel slots via Unified KV Cache (~${preview.kv_per_session_gib} GiB per full-length slot; 1M total token cap).`
+                    : `Each session reserves ${preview.kv_per_session_gib} GiB of KV cache at full length.`
                   : "Per-session KV size will appear once the model architecture is verified on HuggingFace."}
               </div>
             </div>
@@ -1613,62 +1612,147 @@ export function ModelScalingTab({
                   </span>
                 </div>
               </div>
-
-              {/* Hardware Tier Comparison & Account Eligibility */}
-              <div className="pt-3 border-t border-border/70 space-y-2.5 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground flex items-center gap-1.5 font-medium">
-                    <Cpu className="h-3.5 w-3.5" /> GPU Tier Eligibility &amp; Capacity
-                  </span>
-                  <Badge variant={tierBadge.variant}>{tierBadge.label}</Badge>
-                </div>
-                <div className={`grid grid-cols-1 gap-2 ${visibleGpuSpecs.length > 3 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-3"}`}>
-                  {visibleGpuSpecs.map((spec) => {
-                    const verifiedAvailable = Boolean(
-                      gpuAvail?.checked && (gpuAvail.all_gpus?.[spec.tier] ?? gpuAvail.supported_gpus?.[spec.tier])
-                    );
-                    const unverifiedReady = Boolean(!gpuAvail?.checked && canLaunch);
-                    const count = preview.by_gpu?.[spec.tier];
-                    return (
-                      <div
-                        key={spec.tier}
-                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
-                          verifiedAvailable
-                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                            : unverifiedReady
-                            ? "border-border bg-card text-foreground"
-                            : "border-border bg-muted/40 text-muted-foreground opacity-75"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${
-                              verifiedAvailable
-                                ? "bg-emerald-500"
-                                : unverifiedReady
-                                ? "bg-emerald-500/70"
-                                : "bg-zinc-400 dark:bg-zinc-600"
-                            }`}
-                          />
-                          <span className="font-mono font-medium truncate">{spec.label}</span>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {typeof count === "number" ? (
-                            <span className="font-mono text-[11px]">
-                              {count > 0 ? `${count}u` : "Tight"}
-                            </span>
-                          ) : null}
-                          <span className="text-[10px] font-medium uppercase tracking-wide">
-                            {verifiedAvailable ? "Avail" : unverifiedReady ? "Ready" : "No"}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
             </div>
           )}
+
+          {/* Always-Visible Interactive ON/OFF GPU Assignment & Priority Selector */}
+          <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <Cpu className="h-3.5 w-3.5 text-muted-foreground" />
+                  GPU Assignment &amp; Eligibility
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  Toggle which Colab GPUs can be assigned and reorder fallback priority (left-to-right).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-md border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                  Order: {gpuChain.join(" → ")}
+                </span>
+                <Badge variant={tierBadge.variant}>{tierBadge.label}</Badge>
+              </div>
+            </div>
+
+            <div
+              className={`grid grid-cols-1 gap-2 ${
+                visibleGpuSpecs.length > 3 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-3"
+              }`}
+            >
+              {visibleGpuSpecs.map((spec) => {
+                const idx = gpuChain.indexOf(spec.tier);
+                const isEnabled = idx >= 0;
+                const isLastEnabled = isEnabled && gpuChain.length <= 1;
+                const verifiedAvailable = Boolean(
+                  gpuAvail?.checked && (gpuAvail.all_gpus?.[spec.tier] ?? gpuAvail.supported_gpus?.[spec.tier])
+                );
+                const unverifiedReady = Boolean(!gpuAvail?.checked && canLaunch);
+                const count = isPreviewKnown ? preview.by_gpu?.[spec.tier] : undefined;
+                const vramShort = spec.label.match(/\(([^)]+)\)/)?.[1] ?? "";
+
+                return (
+                  <div
+                    key={spec.tier}
+                    data-gpu-tier={spec.tier}
+                    className={`flex flex-col justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
+                      isEnabled
+                        ? "border-emerald-500/40 bg-emerald-500/8 text-foreground"
+                        : "border-border bg-muted/35 text-muted-foreground opacity-75"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`rounded px-1 py-0.5 font-mono text-[10px] font-semibold ${
+                            isEnabled
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : "bg-muted text-muted-foreground"
+                          }`}
+                        >
+                          {isEnabled ? `#${idx + 1}` : "OFF"}
+                        </span>
+                        <span className="font-mono font-semibold text-xs truncate">{spec.tier}</span>
+                        {vramShort ? (
+                          <span className="font-mono text-[10px] text-muted-foreground">{vramShort}</span>
+                        ) : null}
+                      </div>
+                      <ActionTooltip
+                        content={
+                          isLastEnabled
+                            ? "At least one GPU must stay enabled for assignment"
+                            : isEnabled
+                            ? `Turn OFF ${spec.tier} so the provisioner will not assign it`
+                            : `Turn ON ${spec.tier} for automatic GPU assignment`
+                        }
+                        wrap
+                      >
+                        <Switch
+                          aria-label={`Assign ${spec.tier} GPU`}
+                          checked={isEnabled}
+                          disabled={isLastEnabled}
+                          onCheckedChange={() => toggleGpuInChain(spec.tier)}
+                        />
+                      </ActionTooltip>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            verifiedAvailable
+                              ? "bg-emerald-500"
+                              : unverifiedReady
+                              ? "bg-emerald-500/70"
+                              : "bg-zinc-400 dark:bg-zinc-600"
+                          }`}
+                        />
+                        <span className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                          {verifiedAvailable ? "Avail" : unverifiedReady ? "Ready" : "No"}
+                        </span>
+                        {typeof count === "number" ? (
+                          <span
+                            className={`font-mono text-[11px] ${
+                              count > 0 ? "text-foreground font-medium" : "text-amber-600 dark:text-amber-400"
+                            }`}
+                          >
+                            · {count > 0 ? `${count}u` : "Won't fit"}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {isEnabled && gpuChain.length > 1 ? (
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <ActionTooltip content={`Try ${spec.tier} earlier in fallback order`} wrap>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveGpuInChain(spec.tier, -1)}
+                              aria-label={`Move ${spec.tier} earlier`}
+                              className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowLeft className="h-3 w-3" />
+                            </button>
+                          </ActionTooltip>
+                          <ActionTooltip content={`Try ${spec.tier} later in fallback order`} wrap>
+                            <button
+                              type="button"
+                              disabled={idx === gpuChain.length - 1}
+                              onClick={() => moveGpuInChain(spec.tier, 1)}
+                              aria-label={`Move ${spec.tier} later`}
+                              className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowRight className="h-3 w-3" />
+                            </button>
+                          </ActionTooltip>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
 
           {/* Auto-Detected Host RAM Offload Control */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-xl border border-border p-4">
@@ -1795,10 +1879,10 @@ export function ModelScalingTab({
               </Badge>
             </div>
             <CardDescription>
-              Fine-tune GPU priority, engine flags, or directly edit the allowlisted launch command (zero shell execution).
+              Fine-tune engine flags or directly edit the allowlisted launch command (zero shell execution).
             </CardDescription>
           </div>
-          <ActionTooltip content={advancedOpen ? "Collapse advanced engine tuning and command editor" : "Open GPU priority chain, engine flags, and safe full launch command editor"}>
+          <ActionTooltip content={advancedOpen ? "Collapse advanced engine tuning and command editor" : "Open engine flags and safe full launch command editor"}>
             <Button
               type="button"
               size="sm"
@@ -1814,79 +1898,8 @@ export function ModelScalingTab({
 
         {advancedOpen ? (
           <CardContent className="space-y-6 border-t border-border pt-5">
-            {/* GPU Priority Chain */}
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-foreground">GPU Fallback Priority Chain</div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Enable accelerators and reorder fallback priority (left-to-right).
-                  </p>
-                </div>
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  Order: {gpuChain.join(" → ")}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                {gpuChainOptions.map((tier) => {
-                  const idx = gpuChain.indexOf(tier);
-                  const active = idx >= 0;
-                  return (
-                    <div
-                      key={tier}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs ${
-                        active
-                          ? "border-emerald-500/40 bg-emerald-500/8 text-foreground"
-                          : "border-border bg-muted/30 text-muted-foreground"
-                      }`}
-                    >
-                      <ActionTooltip content={active ? `Remove ${tier} from GPU fallback chain` : `Add ${tier} to GPU fallback chain`}>
-                        <button
-                          type="button"
-                          onClick={() => toggleGpuInChain(tier)}
-                          className="inline-flex items-center gap-1.5 px-1 font-mono font-medium cursor-pointer"
-                        >
-                          {active ? (
-                            <span className="text-[10px] text-emerald-600 dark:text-emerald-400">{idx + 1}.</span>
-                          ) : null}
-                          {tier}
-                        </button>
-                      </ActionTooltip>
-                      {active && gpuChain.length > 1 ? (
-                        <div className="flex items-center border-l border-border/70 pl-1">
-                          <ActionTooltip content={`Try ${tier} earlier in fallback order`} wrap>
-                            <button
-                              type="button"
-                              disabled={idx === 0}
-                              onClick={() => moveGpuInChain(tier, -1)}
-                              aria-label={`Move ${tier} earlier`}
-                              className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowLeft className="h-3 w-3" />
-                            </button>
-                          </ActionTooltip>
-                          <ActionTooltip content={`Try ${tier} later in fallback order`} wrap>
-                            <button
-                              type="button"
-                              disabled={idx === gpuChain.length - 1}
-                              onClick={() => moveGpuInChain(tier, 1)}
-                              aria-label={`Move ${tier} later`}
-                              className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowRight className="h-3 w-3" />
-                            </button>
-                          </ActionTooltip>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
             {/* Structured Engine-Specific Tuning Controls */}
-            <div className="space-y-3 border-t border-border pt-5">
+            <div className="space-y-3">
               <div className="text-xs font-semibold text-foreground">
                 {engineDisplayShort} Tuning Parameters
               </div>

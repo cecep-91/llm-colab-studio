@@ -23,6 +23,11 @@ MAX_CONFIG_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB cap for config.json
 MAX_GGUF_QUANTS = 64
 
 _SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+_LORA_GGUF_RE = re.compile(
+    r"(?:^|/)(?:lora|loras|adapter|adapters)/|(?:^|[-_.])lora(?:[-_.]|\.gguf$)",
+    re.IGNORECASE,
+)
+_LEGACY_SUBDIR_RE = re.compile(r"^(?:v1|old|legacy|archive)/", re.IGNORECASE)
 
 # Ordered from most specific to least specific so UD-Q4_K_XL matches before Q4_K, etc.
 _GGUF_QUANT_SPECS: tuple[tuple[str, float], ...] = (
@@ -212,6 +217,8 @@ def _collect_gguf_quants(siblings: list[Any]) -> tuple[list[dict[str, Any]], lis
         if "mmproj" in basename.lower():
             mmproj_files.append(rfilename)
             continue
+        if _LORA_GGUF_RE.search(rfilename):
+            continue
         try:
             safe_name = validate_gguf_file(rfilename)
         except ValueError:
@@ -265,6 +272,22 @@ def _collect_gguf_quants(siblings: list[Any]) -> tuple[list[dict[str, Any]], lis
                 "bits_per_weight": entry["bits_per_weight"],
             }
         )
+
+    # Drop legacy v1/archive duplicate quants when a current non-legacy build with the same quant tag exists
+    modern_tags = {
+        str(q["quant"]).upper()
+        for q in quants
+        if not _LEGACY_SUBDIR_RE.match(str(q["primary_file"]))
+    }
+    if modern_tags:
+        quants = [
+            q
+            for q in quants
+            if not (
+                _LEGACY_SUBDIR_RE.match(str(q["primary_file"]))
+                and str(q["quant"]).upper() in modern_tags
+            )
+        ]
 
     quants.sort(
         key=lambda q: (
@@ -842,6 +865,8 @@ def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
             if not isinstance(item, dict):
                 continue
             fname_raw = str(item.get("primary_file") or item.get("filename") or "").strip()
+            if _LORA_GGUF_RE.search(fname_raw):
+                continue
             try:
                 safe_fname = validate_gguf_file(fname_raw)
             except ValueError:
@@ -860,6 +885,20 @@ def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
                     "bits_per_weight": round(min(64.0, q_bpw), 2) if q_bpw is not None else None,
                 }
             )
+        modern_tags = {
+            str(q["quant"]).upper()
+            for q in clean_quants
+            if not _LEGACY_SUBDIR_RE.match(str(q["primary_file"]))
+        }
+        if modern_tags:
+            clean_quants = [
+                q
+                for q in clean_quants
+                if not (
+                    _LEGACY_SUBDIR_RE.match(str(q["primary_file"]))
+                    and str(q["quant"]).upper() in modern_tags
+                )
+            ]
 
     clean_kv: dict[str, Any] | None = None
     raw_kv = raw.get("kv_params")

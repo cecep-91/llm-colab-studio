@@ -414,6 +414,7 @@ def _compute_ram_offload(
 
 def _estimate_token_speed(
     *,
+    engine: str = "vllm",
     tier: str,
     weights_gib: float,
     active_param_ratio: float,
@@ -426,9 +427,17 @@ def _estimate_token_speed(
     gpu_bw = GPU_BANDWIDTH_GBS.get(tier, 2039.0)
     gib_to_gb = 1.073741824
 
-    eff_low = 0.45 if is_moe else 0.55
-    eff_high = 0.65 if is_moe else 0.75
-    launch_floor_sec = 0.002
+    # Real-world MoE decode reads routed experts PLUS dense backbone (shared expert, attention, lm_head, KV)
+    # and incurs per-layer kernel launch overhead across 40-64 hybrid layers.
+    effective_ratio = max(active_param_ratio, 0.14) if is_moe else 1.0
+    if is_moe:
+        eff_low = 0.22 if engine == "llama_cpp" else 0.26
+        eff_high = 0.34 if engine == "llama_cpp" else 0.38
+        launch_floor_sec = 0.0075 if engine == "llama_cpp" else 0.0060
+    else:
+        eff_low = 0.45 if engine == "llama_cpp" else 0.50
+        eff_high = 0.62 if engine == "llama_cpp" else 0.68
+        launch_floor_sec = 0.0035 if engine == "llama_cpp" else 0.0030
 
     offload_mode = ram_offload.get("mode")
     offload_gib_val = float(ram_offload.get("offload_gib") or 0.0)
@@ -442,17 +451,17 @@ def _estimate_token_speed(
     if offload_active and offload_mode in ("weight_layers", "cpu_offload_gb"):
         cpu_weights_gib = min(weights_gib, offload_gib_val)
         gpu_weights_gib = max(0.0, weights_gib - cpu_weights_gib)
-        gpu_active_gb = gpu_weights_gib * active_param_ratio * gib_to_gb
-        cpu_active_gb = cpu_weights_gib * active_param_ratio * gib_to_gb
+        gpu_active_gb = gpu_weights_gib * effective_ratio * gib_to_gb
+        cpu_active_gb = cpu_weights_gib * effective_ratio * gib_to_gb
 
         t_low_sec = (
             (gpu_active_gb / (gpu_bw * eff_low))
-            + (cpu_active_gb / (CPU_OFFLOAD_BANDWIDTH_GBS * 0.55))
+            + (cpu_active_gb / (CPU_OFFLOAD_BANDWIDTH_GBS * 0.50))
             + launch_floor_sec
         )
         t_high_sec = (
             (gpu_active_gb / (gpu_bw * eff_high))
-            + (cpu_active_gb / (CPU_OFFLOAD_BANDWIDTH_GBS * 0.75))
+            + (cpu_active_gb / (CPU_OFFLOAD_BANDWIDTH_GBS * 0.70))
             + launch_floor_sec
         )
         tps_low = round(1.0 / max(0.001, t_low_sec), 1)
@@ -473,7 +482,7 @@ def _estimate_token_speed(
         # Weights stay on HBM, but paging active KV cache over PCIe reduces sustained throughput.
         eff_low *= 0.72
         eff_high *= 0.80
-        active_gb = weights_gib * active_param_ratio * gib_to_gb
+        active_gb = weights_gib * effective_ratio * gib_to_gb
         tps_low = round(1.0 / ((active_gb / (gpu_bw * eff_low)) + launch_floor_sec), 1)
         tps_high = round(1.0 / ((active_gb / (gpu_bw * eff_high)) + launch_floor_sec), 1)
         return {
@@ -482,7 +491,7 @@ def _estimate_token_speed(
             "decode_tps_low": tps_low,
             "decode_tps_high": tps_high,
             "bottleneck": "ram_offload_pcie",
-            "note": f"Estimated decode on {tier} with SGLang HiCache paging KV cache across PCIe.",
+            "note": f"Estimated single-stream decode on {tier} with SGLang HiCache paging KV cache across PCIe.",
         }
 
     if not fits_on_gpu and not offload_active:
@@ -495,17 +504,17 @@ def _estimate_token_speed(
             "note": f"Model exceeds {tier} usable VRAM without RAM offload; enable RAM offload or pick a smaller quant/context.",
         }
 
-    active_gb = weights_gib * active_param_ratio * gib_to_gb
+    active_gb = weights_gib * effective_ratio * gib_to_gb
     tps_low = round(1.0 / ((active_gb / (gpu_bw * eff_low)) + launch_floor_sec), 1)
     tps_high = round(1.0 / ((active_gb / (gpu_bw * eff_high)) + launch_floor_sec), 1)
-    moe_suffix = f" (MoE active ratio ~{int(round(active_param_ratio * 100))}%)" if is_moe else ""
+    moe_suffix = f" (MoE active + dense backbone ~{int(round(effective_ratio * 100))}%)" if is_moe else ""
     return {
         "experimental": True,
         "known": True,
         "decode_tps_low": tps_low,
         "decode_tps_high": tps_high,
         "bottleneck": "hbm_bandwidth",
-        "note": f"Memory-bandwidth roofline on {tier} ({int(gpu_bw)} GB/s HBM){moe_suffix}.",
+        "note": f"Calibrated single-stream decode estimate on {tier} ({int(gpu_bw)} GB/s){moe_suffix}. Actual speed varies with batch size and context depth.",
     }
 
 
@@ -667,7 +676,8 @@ def calculate_concurrency(
         estimate_source = "hf_gguf" if eng == "llama_cpp" else "hf_safetensors"
         total_weights_gib = resolved_weights
         if eng == "llama_cpp":
-            overhead_gib = round(max(0.8, min(3.0, 0.6 + total_weights_gib * 0.04)), 2)
+            ctx_buf = 1.6 if max_model_len >= 131072 else (0.8 if max_model_len >= 65536 else 0.0)
+            overhead_gib = round(max(1.2, min(6.5, 0.8 + total_weights_gib * 0.05 + ctx_buf)), 2)
         else:
             overhead_gib = round(max(1.5, min(5.0, 1.5 + total_weights_gib * 0.08)), 2)
         total_layers = int(kv_params.get("num_hidden_layers") or full_attn_layers_raw)
@@ -743,7 +753,8 @@ def calculate_concurrency(
     denom = max(min_kv_denom, kv_per_seq_gib)
     raw_max = int(effective_kv_pool_gib // denom)
     fits_on_gpu = raw_max >= 1
-    max_seq_cap = 32
+    # llama-server's --ctx-size is a total shared KV pool (max 1M tokens); cap full-context parallel slots accordingly
+    max_seq_cap = max(1, min(32, 1048576 // max(2048, max_model_len))) if eng == "llama_cpp" else 32
     recommended_seqs = max(1, min(max_seq_cap, raw_max))
 
     # Build per-tier comparison table (include L4/T4 for llama_cpp or when weights fit)
@@ -762,8 +773,24 @@ def calculate_concurrency(
     by_gpu: dict[str, int] = {}
     for g_tier in tiers_to_report:
         g_vram = GPU_TOTAL_VRAM_GIB[g_tier]
-        g_pool = max(0.0, g_vram * gpu_mem_util - base_fixed_no_offload)
+        g_usable = round(g_vram * gpu_mem_util, 2)
+        g_pool = max(0.0, g_usable - base_fixed_no_offload)
         g_raw = int(g_pool // denom)
+        if g_raw == 0 and enable_ram_offload:
+            g_ram = host_ram_gib if g_tier == tier else DEFAULT_COLAB_HOST_RAM_GIB.get(g_tier, 53.0)
+            g_off = _compute_ram_offload(
+                engine=eng,
+                tier=g_tier,
+                usable_vram_gib=g_usable,
+                weights_gib=total_weights_gib,
+                overhead_gib=overhead_gib,
+                kv_per_seq_gib=kv_per_seq_gib,
+                total_layers=total_layers,
+                host_ram_gib=g_ram,
+                enable_ram_offload=True,
+            )
+            if g_off["supported"] is True and g_off["fits_with_offload"] is True:
+                g_raw = 1
         if estimate_source == "curated" and g_tier in ("G4", "H100", "A100"):
             by_gpu[g_tier] = max(1, min(max_seq_cap, g_raw))
         else:
@@ -773,6 +800,7 @@ def calculate_concurrency(
     spare_gib = max(0.0, round(usable_vram_gib - fixed_gib - used_by_recommended_gib, 2))
 
     token_speed_estimate = _estimate_token_speed(
+        engine=eng,
         tier=tier,
         weights_gib=total_weights_gib,
         active_param_ratio=active_param_ratio,
