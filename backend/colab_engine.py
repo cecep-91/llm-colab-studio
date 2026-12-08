@@ -360,6 +360,23 @@ def normalize_domain(raw: str) -> str:
     return d.strip("/").strip()
 
 
+COLAB_ESTIMATED_CU_PER_HR: dict[str, float] = {
+    "T4": 1.96,
+    "L4": 2.73,
+    "G4": 9.0,
+    "A100": 13.10,
+    "H100": 18.0,
+}
+
+
+def _resolve_tier_for_cu_rate(hardware: str | None) -> str | None:
+    text = (hardware or "").upper()
+    for tier in ("H100", "G4", "A100", "L4", "T4"):
+        if tier in text:
+            return tier
+    return None
+
+
 def parse_usage_output(text: str) -> dict[str, Any]:
     bal = re.search(r"Current balance:\s*([0-9.]+)", text)
     rate = re.search(r"Usage rate:\s*([0-9.]+)", text)
@@ -372,6 +389,7 @@ def parse_usage_output(text: str) -> dict[str, Any]:
         "usage_rate_hr": usage_rate,
         "active_assignments": int(cnt.group(1)) if cnt else 0,
         "estimated_hours_left": hours_left,
+        "rate_estimated": False,
     }
 
 
@@ -1739,7 +1757,13 @@ class ColabEngineController:
                 "can_launch": False,
                 "reason": "Connect a Google Colab account first.",
             },
-            "usage": {"balance_cu": None, "usage_rate_hr": None, "active_assignments": 0, "estimated_hours_left": None},
+            "usage": {
+                "balance_cu": None,
+                "usage_rate_hr": None,
+                "active_assignments": 0,
+                "estimated_hours_left": None,
+                "rate_estimated": False,
+            },
             "sessions": [],
             "region": None,
             "token_speed": {
@@ -2174,6 +2198,76 @@ class ColabEngineController:
             if self.state.get("cost_guard") is not None:
                 self.state["cost_guard"]["last_active_ts"] = int(ts)
 
+    def _reset_session_telemetry_locked(self, *, clear_remote: bool = True) -> None:
+        """Reset all per-session runtime metrics (must be called under self.lock)."""
+        self.state["telemetry_history"] = []
+        self.state["keepalive"] = {
+            "last_ping_ts": None,
+            "ping_count": 0,
+            "latency_ms": None,
+            "status": "standby",
+        }
+        self.state["token_speed"] = {
+            "measured_tps": None,
+            "completion_tokens": None,
+            "prompt_tokens": None,
+            "latency_ms": None,
+            "measured_at": None,
+            "experimental": True,
+        }
+        if clear_remote:
+            self.state["region"] = None
+            self.state["remote"] = {
+                "gpu": None,
+                "vm": {},
+                "vllm_alive": False,
+                "vllm_ready": False,
+                "vllm_pid": None,
+                "models": [],
+                "cf_alive": False,
+                "cf_pid": None,
+                "log_tail": "",
+                "cf_log_tail": "",
+            }
+
+    def _enrich_usage_runway_locked(self) -> None:
+        """Keep Compute Runway accurate right on VM launch and cleanly idle on stop (must hold self.lock)."""
+        usage = dict(self.state.get("usage") or {})
+        sessions = list(self.state.get("sessions") or [])
+        sess_name = str(self.config.get("session_name") or "")
+        target = next((s for s in sessions if s.get("name") == sess_name), None)
+        if target is None and sessions:
+            target = sessions[0]
+
+        bal = usage.get("balance_cu")
+        raw_rate = usage.get("usage_rate_hr")
+        was_estimated = bool(usage.get("rate_estimated"))
+
+        if target is not None:
+            if raw_rate is not None and float(raw_rate) > 0 and not was_estimated:
+                rate = float(raw_rate)
+                usage["usage_rate_hr"] = rate
+                usage["rate_estimated"] = False
+                usage["estimated_hours_left"] = round(float(bal) / rate, 2) if bal is not None else None
+            else:
+                gpu_name = ((self.state.get("remote") or {}).get("gpu") or {}).get("name")
+                tier = _resolve_tier_for_cu_rate(target.get("hardware") or gpu_name)
+                est_rate = COLAB_ESTIMATED_CU_PER_HR.get(tier or "")
+                if est_rate is not None:
+                    usage["usage_rate_hr"] = est_rate
+                    usage["rate_estimated"] = True
+                    usage["estimated_hours_left"] = round(float(bal) / est_rate, 2) if bal is not None else None
+                else:
+                    usage["rate_estimated"] = False
+                    usage["estimated_hours_left"] = None
+            if int(usage.get("active_assignments") or 0) < len(sessions):
+                usage["active_assignments"] = len(sessions)
+        else:
+            usage["usage_rate_hr"] = 0.0 if bal is not None else None
+            usage["estimated_hours_left"] = None
+            usage["rate_estimated"] = False
+        self.state["usage"] = usage
+
     def _sync_cost_guard_tracking(self, now: float | None = None) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
         with self.lock:
@@ -2189,9 +2283,11 @@ class ColabEngineController:
             if target is not None:
                 ep = str(target.get("endpoint") or target.get("name") or "")
                 if self._tracked_session_endpoint != ep:
+                    switched_vm = self._tracked_session_endpoint is not None
+                    self._reset_session_telemetry_locked(clear_remote=switched_vm)
                     self._tracked_session_endpoint = ep
                     self._session_started_ts = (
-                        ts - float(vm_uptime) if (vm_uptime and float(vm_uptime) > 0) else ts
+                        ts - float(vm_uptime) if (vm_uptime and float(vm_uptime) > 0 and not switched_vm) else ts
                     )
                     self._session_start_cu = float(cur_cu) if cur_cu is not None else None
                     self._last_active_ts = ts
@@ -2223,11 +2319,15 @@ class ColabEngineController:
                     "last_trigger_reason": prev_reason,
                 }
             else:
+                had_tracked = self._tracked_session_endpoint is not None
                 self._tracked_session_endpoint = None
                 self._session_started_ts = None
                 self._session_start_cu = None
                 self._last_active_ts = None
-                self.state["region"] = None
+                if had_tracked:
+                    self._reset_session_telemetry_locked(clear_remote=True)
+                else:
+                    self.state["region"] = None
                 cg = {
                     "session_started_ts": None,
                     "session_start_cu": None,
@@ -2238,6 +2338,7 @@ class ColabEngineController:
                     "last_trigger_reason": prev_reason,
                 }
             self.state["cost_guard"] = cg
+            self._enrich_usage_runway_locked()
             return dict(cg)
 
     def evaluate_cost_guard(self, now: float | None = None) -> str | None:
@@ -3200,21 +3301,11 @@ class ColabEngineController:
                 "usage_rate_hr": None,
                 "active_assignments": 0,
                 "estimated_hours_left": None,
+                "rate_estimated": False,
             }
             self.state["sessions"] = []
-            self.state["remote"] = {
-                "gpu": None,
-                "vm": {},
-                "vllm_alive": False,
-                "vllm_ready": False,
-                "vllm_pid": None,
-                "models": [],
-                "cf_alive": False,
-                "cf_pid": None,
-                "log_tail": "",
-                "cf_log_tail": "",
-            }
-            self.state["keepalive"]["status"] = "standby"
+            self._tracked_session_endpoint = None
+            self._reset_session_telemetry_locked(clear_remote=True)
 
         if forced_with_active:
             self.log(
@@ -3329,24 +3420,16 @@ class ColabEngineController:
             target_name = self.config["session_name"]
             target = next((s for s in self.state["sessions"] if s.get("name") == target_name), None)
 
+        # Sync tracked VM endpoint & Compute Runway BEFORE probing so a new/stopped VM resets stale charts immediately
+        self._sync_cost_guard_tracking()
+
         if target and include_probe:
             self._probe_and_keepalive(target_name)
         elif not target:
             self.stop_tunnel()
             with self.lock:
-                self.state["remote"] = {
-                    "gpu": None,
-                    "vm": {},
-                    "vllm_alive": False,
-                    "vllm_ready": False,
-                    "vllm_pid": None,
-                    "models": [],
-                    "cf_alive": False,
-                    "cf_pid": None,
-                    "log_tail": "",
-                    "cf_log_tail": "",
-                }
-                self.state["keepalive"]["status"] = "standby"
+                self._reset_session_telemetry_locked(clear_remote=True)
+                self._enrich_usage_runway_locked()
                 if (
                     not self.state["auto_enabled"]
                     and not self.state.get("colab_tos_required")
@@ -3394,6 +3477,8 @@ class ColabEngineController:
                     "ping_ms": elapsed_ms,
                 }
                 with self.lock:
+                    if not any(s.get("name") == session_name for s in (self.state.get("sessions") or [])):
+                        return None
                     prev_ready = bool((self.state.get("remote") or {}).get("vllm_ready"))
                     self.state["remote"] = data
                     self.state["keepalive"] = {
@@ -3539,6 +3624,14 @@ class ColabEngineController:
             self.state["remote"]["vllm_ready"] = False
             self.state["remote"]["vllm_pid"] = None
             self.state["remote"]["models"] = []
+            self.state["token_speed"] = {
+                "measured_tps": None,
+                "completion_tokens": None,
+                "prompt_tokens": None,
+                "latency_ms": None,
+                "measured_at": None,
+                "experimental": True,
+            }
             self.state["phase"] = "engine_stopped"
 
         self._probe_and_keepalive(sess_name)
@@ -3558,12 +3651,29 @@ class ColabEngineController:
             self.log(f"Stopped Colab session '{target}' and ended GPU billing.")
         else:
             self.log(f"Stop '{target}': {(cp.stderr or cp.stdout).strip()}", "warn")
+        with self.lock:
+            self.state["sessions"] = [
+                s for s in (self.state.get("sessions") or [])
+                if s.get("name") != target and s.get("endpoint") != target
+            ]
+            if not self.state["sessions"]:
+                self._tracked_session_endpoint = None
+                self._reset_session_telemetry_locked(clear_remote=True)
+                self._enrich_usage_runway_locked()
         self.refresh_colab_status(include_probe=False)
 
     def deploy_vllm_on_active_session(self, force_restart: bool = False) -> bool:
         self.reload_env(quiet=True)
         with self.lock:
             self.state["engine_stopped_by_user"] = False
+            self.state["token_speed"] = {
+                "measured_tps": None,
+                "completion_tokens": None,
+                "prompt_tokens": None,
+                "latency_ms": None,
+                "measured_at": None,
+                "experimental": True,
+            }
             if force_restart:
                 self._consecutive_deploy_failures = 0
             cfg = dict(self.config)
@@ -3755,17 +3865,22 @@ class ColabEngineController:
         with self.lock:
             self.state["sessions"] = list(candidates)
 
+        raw_active_assignments = 0
+        usage_cp = self._run_colab(["usage"], timeout=25)
+        if usage_cp.returncode == 0:
+            usage = parse_usage_output(usage_cp.stdout)
+            raw_active_assignments = int(usage.get("active_assignments") or 0)
+            with self.lock:
+                self.state["usage"] = usage
+
+        self._sync_cost_guard_tracking()
+
         if len(candidates) == 1:
             only = candidates[0]
             return ("adopt", only) if only.get("name") == sess_name else ("blocked", only)
 
-        usage_cp = self._run_colab(["usage"], timeout=25)
-        if usage_cp.returncode == 0:
-            usage = parse_usage_output(usage_cp.stdout)
-            with self.lock:
-                self.state["usage"] = usage
-            if usage["active_assignments"] > 0:
-                return "blocked", None
+        if raw_active_assignments > 0:
+            return "blocked", None
         return "none", None
 
     def _attempt_assign_and_run(self) -> None:

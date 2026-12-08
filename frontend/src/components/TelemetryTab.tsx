@@ -20,9 +20,11 @@ export function TelemetryTab({
   onProbe: () => void;
 }) {
   const [showLogs, setShowLogs] = useState(false);
-  const { remote, telemetry_history } = snapshot.state;
-  const gpu = remote.gpu;
-  const vm = remote.vm || {};
+  const { remote, telemetry_history, sessions } = snapshot.state;
+  const hasSession = sessions.length > 0;
+  const gpu = hasSession ? remote.gpu : null;
+  const vm = hasSession ? remote.vm || {} : {};
+  const chartData = hasSession ? telemetry_history : [];
 
   const engineTitle =
     snapshot.config.engine === "sglang"
@@ -30,6 +32,10 @@ export function TelemetryTab({
       : snapshot.config.engine === "llama_cpp"
       ? "llama.cpp"
       : "vLLM";
+  const diskSubtitle =
+    snapshot.config.engine === "llama_cpp"
+      ? "Cached GGUF model weights & llama.cpp binaries"
+      : "Cached model weights & CUDA kernels";
   const vramUsedGib = gpu ? (gpu.mem_used_mib / 1024).toFixed(1) : "0.0";
   const vramTotalGib = gpu ? (gpu.mem_total_mib / 1024).toFixed(1) : "-";
   const vramPct = gpu && gpu.mem_total_mib > 0 ? Math.round((gpu.mem_used_mib / gpu.mem_total_mib) * 100) : 0;
@@ -93,7 +99,7 @@ export function TelemetryTab({
               {vm.disk_total_gib ? `${vm.disk_used_gib} / ${vm.disk_total_gib} GiB` : "-"}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Cached FP8 model weights &amp; CUDA kernels
+              {diskSubtitle}
             </p>
           </CardContent>
         </Card>
@@ -106,11 +112,19 @@ export function TelemetryTab({
             <CardTitle>Real-Time Utilization</CardTitle>
             <CardDescription>VRAM %, GPU Compute %, and Host RAM % over recent heartbeat probes</CardDescription>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline">VRAM</Badge>
             <Badge variant="success">GPU Compute</Badge>
-            <ActionTooltip content="Run an immediate GPU telemetry probe and keep-alive heartbeat on the active Colab runtime">
-              <Button size="sm" variant="secondary" onClick={onProbe}>
+            <Badge variant="warning">Host RAM</Badge>
+            <ActionTooltip
+              content={
+                hasSession
+                  ? "Run an immediate GPU telemetry probe and keep-alive heartbeat on the active Colab runtime"
+                  : "Start a Colab GPU runtime before running a hardware probe"
+              }
+              wrap
+            >
+              <Button size="sm" variant="secondary" disabled={!hasSession} onClick={onProbe}>
                 <RefreshCw className="h-3.5 w-3.5" />
                 Probe Now
               </Button>
@@ -118,14 +132,16 @@ export function TelemetryTab({
           </div>
         </CardHeader>
         <CardContent>
-          {telemetry_history.length === 0 ? (
-            <div className="flex h-64 items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
-              Telemetry history will populate automatically while the GPU runtime is active.
+          {chartData.length === 0 ? (
+            <div className="flex h-64 items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground px-4 text-center">
+              {hasSession
+                ? "Collecting first telemetry probe from the active Colab GPU runtime..."
+                : "No active GPU runtime. Utilization history resets on stop and populates once a runtime starts."}
             </div>
           ) : (
             <div className="h-64 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={telemetry_history} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
+                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,138,0.18)" />
                   <XAxis dataKey="time" tick={{ fontSize: 11, fill: "#a1a1aa" }} />
                   <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 11, fill: "#a1a1aa" }} />
@@ -191,7 +207,7 @@ export function TelemetryTab({
         {showLogs ? (
           <CardContent>
             <pre className="max-h-80 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 font-mono text-[11px] leading-relaxed text-zinc-300">
-              {remote.log_tail || "No remote vLLM log lines captured yet."}
+              {remote.log_tail || `No remote ${engineTitle} log lines captured yet.`}
             </pre>
           </CardContent>
         ) : null}

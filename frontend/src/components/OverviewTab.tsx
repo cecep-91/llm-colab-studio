@@ -232,6 +232,14 @@ export function OverviewTab({
 
   const isReady = Boolean(state.remote.vllm_ready);
   const hasSession = state.sessions.some((s) => s.name === config.session_name);
+
+  // Clear local Quick Test result whenever runtime stops or model/engine changes
+  useEffect(() => {
+    if (!isReady) {
+      setChatResult(null);
+      setChatError(null);
+    }
+  }, [isReady, config.model, activeEngine]);
   const gpuAvail = state.gpu_availability;
   const canLaunch = Boolean(gpuAvail?.can_launch);
   const launchBlockReason =
@@ -757,15 +765,24 @@ export function OverviewTab({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">
-              {state.usage.estimated_hours_left != null
+              {hasSession && state.usage.estimated_hours_left != null
                 ? `~${Math.round(state.usage.estimated_hours_left)} hrs`
                 : state.usage.balance_cu != null
                 ? `${state.usage.balance_cu.toFixed(0)} CU`
                 : "-"}
             </div>
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-              {state.usage.balance_cu != null ? `${state.usage.balance_cu.toFixed(1)} CU left` : "Syncing usage"}
-              {state.usage.usage_rate_hr != null ? ` · ${state.usage.usage_rate_hr.toFixed(2)} CU/hr` : ""}
+              {state.usage.balance_cu != null
+                ? hasSession
+                  ? `${state.usage.balance_cu.toFixed(1)} CU left${
+                      state.usage.usage_rate_hr != null
+                        ? ` · ${state.usage.rate_estimated ? "~" : ""}${state.usage.usage_rate_hr.toFixed(2)} CU/hr${
+                            state.usage.rate_estimated ? " (est.)" : ""
+                          }`
+                        : ""
+                    }`
+                  : `Idle · 0.00 CU/hr`
+                : "Syncing usage"}
             </p>
           </CardContent>
         </Card>
@@ -782,9 +799,9 @@ export function OverviewTab({
           <CardContent>
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <span className="text-2xl font-semibold tabular-nums">
-                {formatDuration(state.remote.vm?.uptime_sec)}
+                {hasSession ? formatDuration(state.remote.vm?.uptime_sec) : "Standby"}
               </span>
-              {measuredTps != null ? (
+              {hasSession && measuredTps != null ? (
                 <Badge variant="success" className="font-mono text-[10px]">
                   {measuredTps.toFixed(1)} tok/s (Experimental)
                 </Badge>
@@ -800,11 +817,13 @@ export function OverviewTab({
               ) : null}
             </div>
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-              {state.keepalive.latency_ms != null
+              {!hasSession
+                ? "Keep-alive standby"
+                : state.keepalive.latency_ms != null
                 ? `Keep-alive ${state.keepalive.latency_ms} ms (${state.keepalive.ping_count} checks)`
                 : state.tunnel.running
                 ? "SSH tunnel active"
-                : "Keep-alive standby"}
+                : "Starting telemetry probe..."}
             </p>
           </CardContent>
         </Card>

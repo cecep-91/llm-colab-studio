@@ -2680,6 +2680,133 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
                 ctrl.state["engine_stopped_by_user"] = False
             self._reset_controller_defaults(ctrl)
 
+    def test_session_stop_and_switch_resets_telemetry_and_computes_immediate_runway(self):
+        with TestClient(app):
+            ctrl = get_controller()
+            self._reset_controller_defaults(ctrl)
+
+            # 1. Fresh L4 runtime while Colab billing API still lags at 0.00/hr -> immediate estimated runway!
+            def _mock_l4_lag(args, **kwargs):
+                cp = MagicMock(returncode=0, stderr="")
+                if args == ["usage"]:
+                    cp.stdout = "Current balance: 2053.60 compute units\nUsage rate: 0.00/hr\nActive assignments: 1\n"
+                elif args == ["sessions"]:
+                    cp.stdout = "[llm-studio] gpu-l4-s-ase1b0-example00001 | Hardware: L4 | Shape: Standard\n"
+                elif args == ["whoami"]:
+                    cp.stdout = "Auth provider: oauth2\nEmail: test@example.com\n"
+                else:
+                    cp.stdout = ""
+                return cp
+
+            with (
+                patch.object(ctrl, "_run_colab", side_effect=_mock_l4_lag),
+                patch.object(ctrl, "refresh_gpu_availability"),
+            ):
+                ctrl.refresh_colab_status(include_probe=False)
+
+            with ctrl.lock:
+                u = dict(ctrl.state["usage"])
+            self.assertAlmostEqual(u["usage_rate_hr"], 2.73, places=2)
+            self.assertTrue(u["rate_estimated"])
+            self.assertAlmostEqual(u["estimated_hours_left"], round(2053.60 / 2.73, 2), places=2)
+
+            # 2. Once Colab reports exact live rate (> 0), switch seamlessly from estimate to live rate
+            def _mock_l4_live(args, **kwargs):
+                cp = _mock_l4_lag(args, **kwargs)
+                if args == ["usage"]:
+                    cp.stdout = "Current balance: 2053.00 compute units\nUsage rate: 2.85/hr\nActive assignments: 1\n"
+                return cp
+
+            with (
+                patch.object(ctrl, "_run_colab", side_effect=_mock_l4_live),
+                patch.object(ctrl, "refresh_gpu_availability"),
+            ):
+                ctrl.refresh_colab_status(include_probe=False)
+
+            with ctrl.lock:
+                u2 = dict(ctrl.state["usage"])
+            self.assertAlmostEqual(u2["usage_rate_hr"], 2.85, places=2)
+            self.assertFalse(u2["rate_estimated"])
+            self.assertAlmostEqual(u2["estimated_hours_left"], round(2053.00 / 2.85, 2), places=2)
+
+            # Populate stale telemetry_history, keepalive, and measured token speed on L4 VM
+            with ctrl.lock:
+                ctrl.state["telemetry_history"] = [
+                    {"ts": 100, "time": "22:43:05", "vram_pct": 50.0, "gpu_util_pct": 35.0, "ram_pct": 12.0, "temp_c": 52.0, "ping_ms": 900}
+                ]
+                ctrl.state["keepalive"] = {"last_ping_ts": 100, "ping_count": 33, "latency_ms": 15709, "status": "healthy"}
+                ctrl.state["token_speed"]["measured_tps"] = 58.2
+
+            # 3. Switching directly to a DIFFERENT VM endpoint resets stale telemetry, keepalive, and token_speed
+            def _mock_new_a100(args, **kwargs):
+                cp = MagicMock(returncode=0, stderr="")
+                if args == ["usage"]:
+                    cp.stdout = "Current balance: 2050.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 1\n"
+                elif args == ["sessions"]:
+                    cp.stdout = "[llm-studio] gpu-a100-hm-euw4a0-brandnew999 | Hardware: A100 | Shape: High-RAM\n"
+                else:
+                    cp.stdout = ""
+                return cp
+
+            with (
+                patch.object(ctrl, "_run_colab", side_effect=_mock_new_a100),
+                patch.object(ctrl, "refresh_gpu_availability"),
+            ):
+                ctrl.refresh_colab_status(include_probe=False)
+
+            with ctrl.lock:
+                self.assertEqual(ctrl.state["telemetry_history"], [])
+                self.assertEqual(ctrl.state["keepalive"]["ping_count"], 0)
+                self.assertIsNone(ctrl.state["keepalive"]["latency_ms"])
+                self.assertIsNone(ctrl.state["token_speed"]["measured_tps"])
+                self.assertAlmostEqual(ctrl.state["usage"]["usage_rate_hr"], 13.10, places=2)
+                self.assertTrue(ctrl.state["usage"]["rate_estimated"])
+
+                # Add a point on the new VM, then stop the session
+                ctrl.state["telemetry_history"] = [
+                    {"ts": 200, "time": "23:43:11", "vram_pct": 62.0, "gpu_util_pct": 10.0, "ram_pct": 18.0, "temp_c": 48.0, "ping_ms": 400}
+                ]
+                ctrl.state["keepalive"] = {"last_ping_ts": 200, "ping_count": 4, "latency_ms": 400, "status": "healthy"}
+
+            # 4. Stopping session resets telemetry graph, keepalive, remote, and sets Compute Runway to idle 0.00/hr
+            def _mock_after_stop(args, **kwargs):
+                cp = MagicMock(returncode=0, stderr="")
+                if args == ["usage"]:
+                    cp.stdout = "Current balance: 2049.50 compute units\nUsage rate: 13.10/hr\nActive assignments: 0\n"
+                else:
+                    cp.stdout = ""
+                return cp
+
+            with (
+                patch.object(ctrl, "_run_colab", side_effect=_mock_after_stop),
+                patch.object(ctrl, "refresh_gpu_availability"),
+                patch.object(ctrl, "stop_tunnel"),
+            ):
+                ctrl.stop_remote_session("llm-studio")
+
+            with ctrl.lock:
+                self.assertEqual(ctrl.state["sessions"], [])
+                self.assertEqual(ctrl.state["telemetry_history"], [])
+                self.assertEqual(ctrl.state["keepalive"]["ping_count"], 0)
+                self.assertIsNone(ctrl.state["keepalive"]["latency_ms"])
+                self.assertEqual(ctrl.state["keepalive"]["status"], "standby")
+                self.assertIsNone(ctrl.state["remote"]["gpu"])
+                self.assertIsNone(ctrl.state["usage"]["estimated_hours_left"])
+                self.assertEqual(ctrl.state["usage"]["usage_rate_hr"], 0.0)
+                self.assertFalse(ctrl.state["usage"]["rate_estimated"])
+
+            # 5. Late in-flight probe finishing after stop MUST NOT resurrect telemetry_history
+            late_probe_cp = MagicMock(
+                returncode=0,
+                stderr="",
+                stdout='COLAB_PROBE_JSON:{"gpu":{"name":"NVIDIA A100","mem_used_mib":40000,"mem_total_mib":81920,"util_pct":50,"temp_c":60},"vm":{"ram_used_gib":10,"ram_total_gib":83.5},"vllm_alive":true,"vllm_ready":true}\n',
+            )
+            with patch.object(ctrl, "_run_colab", return_value=late_probe_cp):
+                self.assertIsNone(ctrl._probe_and_keepalive("llm-studio"))
+            with ctrl.lock:
+                self.assertEqual(ctrl.state["telemetry_history"], [])
+            self._reset_controller_defaults(ctrl)
+
 
 if __name__ == "__main__":
     unittest.main()

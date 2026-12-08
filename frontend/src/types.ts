@@ -294,6 +294,7 @@ export interface AppSnapshot {
       usage_rate_hr: number | null;
       active_assignments: number;
       estimated_hours_left: number | null;
+      rate_estimated?: boolean;
     };
     sessions: ColabSessionItem[];
     region: string | null;

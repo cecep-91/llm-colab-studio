@@ -56,7 +56,7 @@ const CONTEXT_PRESETS = [
   { label: "32K", value: 32768 },
   { label: "64K", value: 65536 },
   { label: "128K", value: 131072 },
-  { label: "262K", value: 262144 },
+  { label: "256K", value: 262144 },
 ];
 
 const ENGINE_OPTIONS: Array<{
