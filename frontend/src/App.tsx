@@ -19,7 +19,15 @@ import { OverviewTab } from "./components/OverviewTab";
 import { ModelScalingTab } from "./components/ModelScalingTab";
 import { TelemetryTab } from "./components/TelemetryTab";
 import { ColabSecurityTab } from "./components/ColabSecurityTab";
-import { Badge, Button, Dialog, DialogClose, DialogContent } from "./components/ui";
+import {
+  ActionTooltip,
+  Badge,
+  Button,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  TooltipProvider,
+} from "./components/ui";
 
 type NavKey = "overview" | "scaling" | "telemetry" | "security";
 
@@ -123,8 +131,15 @@ export default function App() {
 
   const isOnline = Boolean(snapshot.state.remote.vllm_ready);
   const servedAlias = snapshot.config.served_model_name || "qwen3.8-27b";
+  const activeEngineLabel =
+    snapshot.config.engine === "sglang"
+      ? "SGLang"
+      : snapshot.config.engine === "llama_cpp"
+      ? "llama.cpp"
+      : "vLLM";
 
   return (
+    <TooltipProvider delayDuration={160} skipDelayDuration={80} disableHoverableContent>
     <div className="min-h-screen flex bg-background text-foreground">
       {/* Desktop Left Sidebar */}
       <aside className="hidden md:flex md:w-60 md:flex-col md:fixed md:inset-y-0 border-r border-border bg-sidebar">
@@ -175,24 +190,28 @@ export default function App() {
               {snapshot.viewer.email}
             </span>
             <div className="flex items-center gap-1 shrink-0">
-              <Button
-                size="icon"
-                variant="ghost"
-                className="h-8 w-8"
-                aria-label="Toggle theme"
-                onClick={() => setDark((d) => !d)}
-              >
-                {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="h-8 w-8"
-                aria-label="Sign out"
-                onClick={handleSignOutClick}
-              >
-                <LogOut className="h-3.5 w-3.5" />
-              </Button>
+              <ActionTooltip content={dark ? "Switch to light theme" : "Switch to dark theme"}>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-8 w-8"
+                  aria-label="Toggle theme"
+                  onClick={() => setDark((d) => !d)}
+                >
+                  {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                </Button>
+              </ActionTooltip>
+              <ActionTooltip content="Sign out of the dashboard (keeps any active Colab GPU VM running)">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-8 w-8"
+                  aria-label="Sign out"
+                  onClick={handleSignOutClick}
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </Button>
+              </ActionTooltip>
             </div>
           </div>
         </div>
@@ -221,15 +240,17 @@ export default function App() {
             <span className="hidden sm:inline font-mono">
               {snapshot.config.max_num_seqs} users max · {Math.round(snapshot.config.max_model_len / 1024)}K ctx
             </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="md:hidden"
-              aria-label="Sign out"
-              onClick={handleSignOutClick}
-            >
-              <LogOut className="h-3.5 w-3.5" />
-            </Button>
+            <ActionTooltip content="Sign out of the dashboard (keeps any active Colab GPU VM running)">
+              <Button
+                size="sm"
+                variant="ghost"
+                className="md:hidden"
+                aria-label="Sign out"
+                onClick={handleSignOutClick}
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </Button>
+            </ActionTooltip>
           </div>
         </header>
 
@@ -279,7 +300,16 @@ export default function App() {
                     method: "POST",
                     body: JSON.stringify({ force_restart: true }),
                   });
-                  showToast(`Restarting vLLM as '${servedAlias}'...`);
+                  showToast(`Starting ${activeEngineLabel} as '${servedAlias}'...`);
+                })
+              }
+              onStopModel={() =>
+                runAction("stop-engine", async () => {
+                  await apiRequest("/api/stop-engine", {
+                    method: "POST",
+                    body: JSON.stringify({}),
+                  });
+                  showToast(`Stopped ${activeEngineLabel} model server (Colab GPU VM kept active).`);
                 })
               }
               onStopInstance={() =>
@@ -311,7 +341,7 @@ export default function App() {
                     method: "POST",
                     body: JSON.stringify({ force_restart: true }),
                   });
-                  showToast(`Applying settings to live vLLM ('${servedAlias}')...`);
+                  showToast(`Applying settings to live ${activeEngineLabel} ('${servedAlias}')...`);
                 })
               }
               onToast={showToast}
@@ -397,5 +427,6 @@ export default function App() {
         </div>
       ) : null}
     </div>
+    </TooltipProvider>
   );
 }

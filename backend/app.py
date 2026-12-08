@@ -745,6 +745,13 @@ async def api_deploy(payload: DeployPayload, user: User = Depends(current_active
     return {"ok": True}
 
 
+@app.post("/api/stop-engine")
+async def api_stop_engine(user: User = Depends(current_active_user)):
+    ctrl = get_controller()
+    await _audit(user.email, "stop_engine", str(ctrl.config["session_name"]))
+    return await asyncio.to_thread(ctrl.stop_remote_engine)
+
+
 @app.post("/api/tunnel")
 async def api_tunnel(payload: TogglePayload, user: User = Depends(current_active_user)):
     ctrl = get_controller()

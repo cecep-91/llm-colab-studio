@@ -38,6 +38,7 @@ import type {
 import { apiRequest } from "../lib/api";
 import { ColabOAuthDialog } from "./ColabSecurityTab";
 import {
+  ActionTooltip,
   Badge,
   Button,
   Card,
@@ -133,7 +134,7 @@ const ALL_GPU_SPECS: Array<{ tier: GpuTier; label: string }> = [
 const DEFAULT_EXTRA_VLLM_ARGS =
   "--gpu-memory-utilization 0.92 --kv-cache-dtype auto --enable-chunked-prefill --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3";
 const DEFAULT_EXTRA_SGLANG_ARGS =
-  "--mem-fraction-static 0.88 --attention-backend flashinfer --reasoning-parser qwen3 --tool-call-parser qwen3_coder";
+  "--mem-fraction-static 0.88 --reasoning-parser auto --tool-call-parser auto";
 const DEFAULT_EXTRA_LLAMA_ARGS =
   "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999";
 
@@ -145,14 +146,19 @@ const BOOL_FLAGS_BY_ENGINE: Record<EngineId, Set<string>> = {
     "--no-enable-prefix-caching",
     "--enforce-eager",
     "--enable-auto-tool-choice",
+    "--trust-remote-code",
+    "--disable-flashinfer-autotune",
   ]),
   sglang: new Set([
     "--enable-mixed-chunk",
     "--disable-radix-cache",
     "--disable-cuda-graph",
     "--enable-hierarchical-cache",
+    "--trust-remote-code",
+    "--ple-offload-embedding",
+    "--no-ple-offload-embedding",
   ]),
-  llama_cpp: new Set(["--jinja", "--cont-batching", "-cb", "--mlock", "--no-mmap"]),
+  llama_cpp: new Set(["--jinja", "--cont-batching", "-cb", "--mlock", "--no-mmap", "--cpu-moe"]),
 };
 
 const LLAMA_FLAG_ALIASES: Record<string, string> = {
@@ -962,15 +968,17 @@ export function ModelScalingTab({
   const vllmReasoningParser = getExtraFlagValue("vllm", extraVllmArgs, "--reasoning-parser");
   const vllmChunkedPrefill = hasExtraBoolFlag("vllm", extraVllmArgs, "--enable-chunked-prefill");
   const vllmEnforceEager = hasExtraBoolFlag("vllm", extraVllmArgs, "--enforce-eager");
+  const vllmTrustRemote = hasExtraBoolFlag("vllm", extraVllmArgs, "--trust-remote-code");
 
   const sglangMemFrac = getExtraFlagValue("sglang", extraSglangArgs, "--mem-fraction-static") || "0.88";
   const sglangKvDtype = getExtraFlagValue("sglang", extraSglangArgs, "--kv-cache-dtype") || "auto";
-  const sglangAttnBackend = getExtraFlagValue("sglang", extraSglangArgs, "--attention-backend") || "flashinfer";
+  const sglangAttnBackend = getExtraFlagValue("sglang", extraSglangArgs, "--attention-backend");
   const sglangToolParser = getExtraFlagValue("sglang", extraSglangArgs, "--tool-call-parser");
   const sglangReasoningParser = getExtraFlagValue("sglang", extraSglangArgs, "--reasoning-parser");
   const sglangSchedulePolicy = getExtraFlagValue("sglang", extraSglangArgs, "--schedule-policy") || "lpm";
   const sglangDisableRadix = hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-radix-cache");
   const sglangDisableCudaGraph = hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-cuda-graph");
+  const sglangTrustRemote = hasExtraBoolFlag("sglang", extraSglangArgs, "--trust-remote-code");
 
   const llamaGpuLayers = getExtraFlagValue("llama_cpp", extraLlamaArgs, "--n-gpu-layers") || "999";
   const llamaFlashAttn = getExtraFlagValue("llama_cpp", extraLlamaArgs, "--flash-attn") || "on";
@@ -1008,10 +1016,18 @@ export function ModelScalingTab({
             </div>
           </div>
           <div className="shrink-0">
-            <Button size="sm" variant={connectedEmail ? "secondary" : "default"} onClick={() => setOauthOpen(true)}>
-              <Link2 className="h-3.5 w-3.5" />
-              {connectedEmail ? "Switch Google Account" : "Connect Google Account"}
-            </Button>
+            <ActionTooltip
+              content={
+                connectedEmail
+                  ? "Switch to another Google Colab account with eligible GPU access"
+                  : "Connect your Google Colab account via OAuth2 PKCE"
+              }
+            >
+              <Button size="sm" variant={connectedEmail ? "secondary" : "default"} onClick={() => setOauthOpen(true)}>
+                <Link2 className="h-3.5 w-3.5" />
+                {connectedEmail ? "Switch Google Account" : "Connect Google Account"}
+              </Button>
+            </ActionTooltip>
           </div>
         </div>
       ) : null}
@@ -1048,30 +1064,37 @@ export function ModelScalingTab({
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3" role="radiogroup" aria-label="Inference Engine">
               {ENGINE_OPTIONS.map((opt) => {
                 const active = engine === opt.id;
+                const engineHint =
+                  opt.id === "vllm"
+                    ? "Serve FP8 / Safetensors checkpoints with vLLM (supports --cpu-offload-gb and Qwen4 nightly)"
+                    : opt.id === "sglang"
+                    ? "Serve FP8 / Safetensors with SGLang RadixAttention prefix caching in an isolated Python 3.12 venv (supports HiCache KV offload)"
+                    : "Serve quantized GGUF models with llama-server CUDA and flexible GPU/RAM layer offload (-ngl)";
                 return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => handleEngineChange(opt.id)}
-                    className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer ${
-                      active
-                        ? "border-emerald-500/60 bg-emerald-500/6 ring-1 ring-emerald-500/30"
-                        : "border-border bg-muted/20 hover:bg-muted/45"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-foreground">{opt.title}</span>
-                      <div className="flex items-center gap-1.5">
-                        <Badge variant={active ? "success" : "outline"} className="text-[10px]">
-                          {opt.badge}
-                        </Badge>
-                        {active ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : null}
+                  <ActionTooltip key={opt.id} content={engineHint}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => handleEngineChange(opt.id)}
+                      className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer ${
+                        active
+                          ? "border-emerald-500/60 bg-emerald-500/6 ring-1 ring-emerald-500/30"
+                          : "border-border bg-muted/20 hover:bg-muted/45"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground">{opt.title}</span>
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant={active ? "success" : "outline"} className="text-[10px]">
+                            {opt.badge}
+                          </Badge>
+                          {active ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : null}
+                        </div>
                       </div>
-                    </div>
-                    <p className="mt-1.5 text-[11px] text-muted-foreground leading-relaxed">{opt.subtitle}</p>
-                  </button>
+                      <p className="mt-1.5 text-[11px] text-muted-foreground leading-relaxed">{opt.subtitle}</p>
+                    </button>
+                  </ActionTooltip>
                 );
               })}
             </div>
@@ -1107,20 +1130,25 @@ export function ModelScalingTab({
                   }}
                   placeholder={engine === "llama_cpp" ? "unsloth/Qwen3-32B-GGUF" : "org/model-repo"}
                 />
-                <Button
-                  type="button"
-                  variant="secondary"
-                  disabled={inspecting || !model.trim()}
-                  onClick={() => void handleVerifyModel()}
-                  className="shrink-0"
+                <ActionTooltip
+                  content="Inspect this HuggingFace repo to verify weights, precision, GGUF quants, and KV cache architecture"
+                  wrap
                 >
-                  {inspecting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Search className="h-3.5 w-3.5" />
-                  )}
-                  Verify Model
-                </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={inspecting || !model.trim()}
+                    onClick={() => void handleVerifyModel()}
+                    className="shrink-0"
+                  >
+                    {inspecting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    Verify Model
+                  </Button>
+                </ActionTooltip>
               </div>
             </div>
           </div>
@@ -1272,9 +1300,11 @@ export function ModelScalingTab({
                 </Badge>
                 <span className="font-mono text-muted-foreground truncate">{ggufFile}</span>
               </div>
-              <Button type="button" size="sm" variant="ghost" onClick={() => void handleVerifyModel()}>
-                Refresh Quants
-              </Button>
+              <ActionTooltip content="Re-fetch available GGUF quantization files and sizes from HuggingFace">
+                <Button type="button" size="sm" variant="ghost" onClick={() => void handleVerifyModel()}>
+                  Refresh Quants
+                </Button>
+              </ActionTooltip>
             </div>
           ) : null}
         </CardContent>
@@ -1373,6 +1403,23 @@ export function ModelScalingTab({
                     setGgufQuant("");
                     setInspectError(null);
                     setCommandDirty(false);
+                    const isQwen4 = item.id.toLowerCase().includes("qwen4");
+                    if (isQwen4) {
+                      setExtraVllmArgs((prev) => {
+                        let next = updateExtraBoolFlag("vllm", prev, "--trust-remote-code", true);
+                        next = updateExtraValueFlag("vllm", next, "--reasoning-parser", "qwen4");
+                        next = updateExtraValueFlag("vllm", next, "--tool-call-parser", "qwen4");
+                        next = updateExtraBoolFlag("vllm", next, "--enable-auto-tool-choice", true);
+                        return next;
+                      });
+                      setExtraSglangArgs((prev) => {
+                        let next = updateExtraBoolFlag("sglang", prev, "--trust-remote-code", true);
+                        next = updateExtraValueFlag("sglang", next, "--attention-backend", "");
+                        next = updateExtraValueFlag("sglang", next, "--reasoning-parser", "qwen4");
+                        next = updateExtraValueFlag("sglang", next, "--tool-call-parser", "qwen4");
+                        return next;
+                      });
+                    }
                     setGpuChain((prev) => {
                       const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
                       return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
@@ -1482,18 +1529,22 @@ export function ModelScalingTab({
             </div>
             <div className="flex flex-wrap gap-1.5">
               {CONTEXT_PRESETS.map((p) => (
-                <Button
+                <ActionTooltip
                   key={p.value}
-                  type="button"
-                  size="sm"
-                  variant={maxLen === p.value ? "default" : "secondary"}
-                  onClick={() => {
-                    setMaxLen(p.value);
-                    setCommandDirty(false);
-                  }}
+                  content={`Set max context length per session to ${p.value.toLocaleString()} tokens`}
                 >
-                  {p.label}
-                </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={maxLen === p.value ? "default" : "secondary"}
+                    onClick={() => {
+                      setMaxLen(p.value);
+                      setCommandDirty(false);
+                    }}
+                  >
+                    {p.label}
+                  </Button>
+                </ActionTooltip>
               ))}
             </div>
           </div>
@@ -1508,21 +1559,26 @@ export function ModelScalingTab({
                     "Verify this custom model on HuggingFace to compute its VRAM & KV cache budget (weights or architecture unknown)."}
                 </p>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                disabled={inspecting || !model.trim()}
-                onClick={() => void handleVerifyModel()}
-                className="shrink-0"
+              <ActionTooltip
+                content="Fetch config.json and weight file sizes from HuggingFace to compute exact VRAM, RAM offload, and concurrency"
+                wrap
               >
-                {inspecting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Search className="h-3.5 w-3.5" />
-                )}
-                Verify Model on HuggingFace
-              </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={inspecting || !model.trim()}
+                  onClick={() => void handleVerifyModel()}
+                  className="shrink-0"
+                >
+                  {inspecting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Search className="h-3.5 w-3.5" />
+                  )}
+                  Verify Model on HuggingFace
+                </Button>
+              </ActionTooltip>
             </div>
           ) : (
             <div className="rounded-xl border border-border bg-muted/25 p-4 space-y-3">
@@ -1758,16 +1814,18 @@ export function ModelScalingTab({
               Fine-tune GPU priority, engine flags, or directly edit the allowlisted launch command (zero shell execution).
             </CardDescription>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            onClick={() => setAdvancedOpen((v) => !v)}
-            aria-expanded={advancedOpen}
-          >
-            {advancedOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-            {advancedOpen ? "Hide Advanced" : "Configure"}
-          </Button>
+          <ActionTooltip content={advancedOpen ? "Collapse advanced engine tuning and command editor" : "Open GPU priority chain, engine flags, and safe full launch command editor"}>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              aria-expanded={advancedOpen}
+            >
+              {advancedOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              {advancedOpen ? "Hide Advanced" : "Configure"}
+            </Button>
+          </ActionTooltip>
         </CardHeader>
 
         {advancedOpen ? (
@@ -1883,6 +1941,7 @@ export function ModelScalingTab({
                         <option value="fp8">fp8</option>
                         <option value="fp8_e4m3">fp8_e4m3</option>
                         <option value="fp8_e5m2">fp8_e5m2</option>
+                        <option value="nvfp4">nvfp4</option>
                       </select>
                     </div>
 
@@ -1919,6 +1978,7 @@ export function ModelScalingTab({
                         }}
                       >
                         <option value="">None</option>
+                        <option value="qwen4">qwen4</option>
                         <option value="qwen3_coder">qwen3_coder</option>
                         <option value="hermes">hermes</option>
                         <option value="llama3_json">llama3_json</option>
@@ -1942,6 +2002,7 @@ export function ModelScalingTab({
                         }
                       >
                         <option value="">None</option>
+                        <option value="qwen4">qwen4</option>
                         <option value="qwen3">qwen3</option>
                         <option value="deepseek_r1">deepseek_r1</option>
                         <option value="granite">granite</option>
@@ -1949,7 +2010,7 @@ export function ModelScalingTab({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3.5 py-2.5">
                       <div>
                         <div className="text-xs font-medium">Chunked Prefill</div>
@@ -1982,6 +2043,21 @@ export function ModelScalingTab({
                           updateEngineExtraArgs(
                             "vllm",
                             updateExtraBoolFlag("vllm", extraVllmArgs, "--enforce-eager", checked)
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3.5 py-2.5">
+                      <div>
+                        <div className="text-xs font-medium">Trust Remote Code</div>
+                        <div className="text-[11px] text-muted-foreground font-mono">--trust-remote-code</div>
+                      </div>
+                      <Switch
+                        checked={vllmTrustRemote}
+                        onCheckedChange={(checked) =>
+                          updateEngineExtraArgs(
+                            "vllm",
+                            updateExtraBoolFlag("vllm", extraVllmArgs, "--trust-remote-code", checked)
                           )
                         }
                       />
@@ -2043,10 +2119,12 @@ export function ModelScalingTab({
                           )
                         }
                       >
+                        <option value="">Auto (Recommended)</option>
                         <option value="flashinfer">flashinfer</option>
                         <option value="fa3">fa3</option>
                         <option value="triton">triton</option>
                         <option value="torch_native">torch_native</option>
+                        <option value="qsa">qsa</option>
                       </select>
                     </div>
 
@@ -2064,6 +2142,8 @@ export function ModelScalingTab({
                         }
                       >
                         <option value="">None</option>
+                        <option value="auto">auto</option>
+                        <option value="qwen4">qwen4</option>
                         <option value="qwen3_coder">qwen3_coder</option>
                         <option value="qwen25">qwen25</option>
                         <option value="llama3">llama3</option>
@@ -2087,7 +2167,10 @@ export function ModelScalingTab({
                         }
                       >
                         <option value="">None</option>
+                        <option value="auto">auto</option>
+                        <option value="qwen4">qwen4</option>
                         <option value="qwen3">qwen3</option>
+                        <option value="qwen3-thinking">qwen3-thinking</option>
                         <option value="deepseek-r1">deepseek-r1</option>
                       </select>
                     </div>
@@ -2113,7 +2196,7 @@ export function ModelScalingTab({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3.5 py-2.5">
                       <div>
                         <div className="text-xs font-medium">Disable Radix Cache</div>
@@ -2140,6 +2223,21 @@ export function ModelScalingTab({
                           updateEngineExtraArgs(
                             "sglang",
                             updateExtraBoolFlag("sglang", extraSglangArgs, "--disable-cuda-graph", checked)
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3.5 py-2.5">
+                      <div>
+                        <div className="text-xs font-medium">Trust Remote Code</div>
+                        <div className="text-[11px] text-muted-foreground font-mono">--trust-remote-code</div>
+                      </div>
+                      <Switch
+                        checked={sglangTrustRemote}
+                        onCheckedChange={(checked) =>
+                          updateEngineExtraArgs(
+                            "sglang",
+                            updateExtraBoolFlag("sglang", extraSglangArgs, "--trust-remote-code", checked)
                           )
                         }
                       />
@@ -2282,24 +2380,31 @@ export function ModelScalingTab({
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    disabled={commandValidating || !launchCommandText.trim()}
-                    onClick={() => void handleValidateCommand()}
+                  <ActionTooltip
+                    content="Check this command against the server's strict allowlist (blocks shell operators and unknown flags) and sync UI fields"
+                    wrap
                   >
-                    {commandValidating ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                    )}
-                    Validate Command
-                  </Button>
-                  <Button type="button" size="sm" variant="ghost" onClick={handleResetCommand}>
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Reset to Generated
-                  </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={commandValidating || !launchCommandText.trim()}
+                      onClick={() => void handleValidateCommand()}
+                    >
+                      {commandValidating ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                      )}
+                      Validate Command
+                    </Button>
+                  </ActionTooltip>
+                  <ActionTooltip content="Discard manual edits and regenerate the launch command from the structured fields above">
+                    <Button type="button" size="sm" variant="ghost" onClick={handleResetCommand}>
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Reset to Generated
+                    </Button>
+                  </ActionTooltip>
                 </div>
               </div>
 
@@ -2572,30 +2677,39 @@ export function ModelScalingTab({
             Resolve or reset the invalid launch command before saving.
           </span>
         ) : null}
-        <Button
-          variant="secondary"
-          disabled={saving || commandStatus === "invalid"}
-          onClick={() => void handleSave(false)}
+        <ActionTooltip
+          content="Save engine, model, scaling, and cost guard settings to PostgreSQL without restarting the active model server"
+          wrap
         >
-          <Save className="h-3.5 w-3.5" />
-          Save Configuration
-        </Button>
-        <Button
-          disabled={saving || !canApplyLive || commandStatus === "invalid"}
-          title={
+          <Button
+            variant="secondary"
+            disabled={saving || commandStatus === "invalid"}
+            onClick={() => void handleSave(false)}
+          >
+            <Save className="h-3.5 w-3.5" />
+            Save Configuration
+          </Button>
+        </ActionTooltip>
+        <ActionTooltip
+          content={
             commandStatus === "invalid"
               ? "Fix or reset the invalid launch command first."
               : !canLaunch
               ? launchBlockReason
               : !hasLiveSession
-              ? "Launch an active GPU runtime before applying changes live."
-              : undefined
+              ? "Launch an active GPU runtime first before applying changes live."
+              : `Save settings and immediately restart ${engineDisplayShort} on your active Colab GPU VM (keeps the GPU VM allocated)`
           }
-          onClick={() => void handleSave(true)}
+          wrap
         >
-          <RotateCcw className="h-3.5 w-3.5" />
-          Save &amp; Apply to Live {engineDisplayShort}
-        </Button>
+          <Button
+            disabled={saving || !canApplyLive || commandStatus === "invalid"}
+            onClick={() => void handleSave(true)}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Save &amp; Apply to Live {engineDisplayShort}
+          </Button>
+        </ActionTooltip>
       </div>
     </div>
   );

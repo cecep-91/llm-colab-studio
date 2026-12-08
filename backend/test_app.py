@@ -55,12 +55,14 @@ from backend.colab_engine import (  # noqa: E402
     build_remote_llama_launch_code,
     build_remote_probe_code,
     build_remote_sglang_launch_code,
+    build_remote_stop_engine_code,
     build_remote_vllm_launch_code,
     load_colab_oauth_client_config,
     parse_colab_gpu_eligibility,
     parse_colab_region,
     parse_oauth_callback_input,
     parse_sessions_output,
+    strip_ansi,
 )
 from backend.concurrency import calculate_concurrency  # noqa: E402
 from backend.db import User, async_session_maker  # noqa: E402
@@ -2405,6 +2407,175 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
                 ctrl.state["sessions"] = []
                 ctrl.state["remote"]["gpu"] = None
                 ctrl.state["remote"]["vm"] = {}
+            self._reset_controller_defaults(ctrl)
+
+    def test_stop_engine_endpoint_ansi_strip_isolated_venvs_and_backoff(self):
+        from backend.launch_args import parse_and_validate_full_command
+
+        # 1. ANSI escape sequence stripping
+        noisy = "\x1b[0;31mCalledProcessError\x1b[0m: \x1b[1;32mexit 1\x1b[0m"
+        self.assertEqual(strip_ansi(noisy), "CalledProcessError: exit 1")
+
+        # 2. Qwen4 & isolated Python 3.12 venv launch scripts + zombie detection
+        sg_code = build_remote_sglang_launch_code(
+            model="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+            served_name="qwen4",
+            max_num_seqs=4,
+            cfg={"max_model_len": 131072, "extra_sglang_args": "--mem-fraction-static 0.85 --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4"},
+        )
+        self.assertIn("/opt/sglang-venv", sg_code)
+        self.assertIn("--python", sg_code)
+        self.assertIn("3.12", sg_code)
+        self.assertIn("--prerelease=allow", sg_code)
+        self.assertIn("refs/pull/55182/head", sg_code)
+        self.assertIn("os.killpg", sg_code)
+        self.assertIn('fields[0] in ("Z", "X")', sg_code)
+
+        vllm_code = build_remote_vllm_launch_code(
+            model="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+            served_name="qwen4",
+            max_num_seqs=4,
+            cfg={"max_model_len": 131072, "extra_vllm_args": "--gpu-memory-utilization 0.90 --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4"},
+        )
+        self.assertIn("/opt/vllm-venv", vllm_code)
+        self.assertIn("https://wheels.vllm.ai/nightly", vllm_code)
+        self.assertIn("Qwen4MoeForConditionalGeneration", vllm_code)
+        self.assertIn("--trust-remote-code", vllm_code)
+
+        llama_code = build_remote_llama_launch_code(
+            model="OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+            served_name="qwen4-gguf",
+            max_num_seqs=2,
+            cfg={"max_model_len": 32768, "gguf_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "extra_llama_args": "--cpu-moe --moe-cache-mib 8192 --jinja"},
+        )
+        self.assertIn('n.startswith("llama-") and "bin-ubuntu-cuda-12." in n', llama_code)
+        self.assertIn("/usr/local/cuda/lib64", llama_code)
+
+        # 3. Conflicting PLE offload flags rejected by allowlist
+        with self.assertRaises(ValueError):
+            parse_and_validate_full_command(
+                "python3 -m sglang.launch_server --model-path Jaython/Qwen4-35B-A3B-FP8-Uncensored "
+                "--ple-offload-embedding --no-ple-offload-embedding"
+            )
+
+        # 4. Stop-engine remote script & POST /api/stop-engine API (NEVER calls `colab stop`)
+        stop_script = build_remote_stop_engine_code()
+        self.assertIn("STOPPED_ENGINE:", stop_script)
+        self.assertIn("sglang.launch_server", stop_script)
+
+        with TestClient(app) as client:
+            login = client.post(
+                "/api/auth/login",
+                data={"username": "admin@example.com", "password": "StrongTestPass!2026"},
+                headers={"Origin": "http://localhost:8787"},
+            )
+            self.assertIn(login.status_code, (200, 204))
+            ctrl = get_controller()
+            with ctrl.lock:
+                ctrl.state["sessions"] = [
+                    {
+                        "name": ctrl.config["session_name"],
+                        "endpoint": "gpu-a100-hm-euw4a0-example00099",
+                        "hardware": "A100",
+                    }
+                ]
+                ctrl.state["auto_enabled"] = True
+                ctrl.state["remote"]["vllm_alive"] = True
+                ctrl.state["remote"]["vllm_ready"] = True
+                ctrl.state["phase"] = "serving"
+
+            seen_cmds: list[list[str]] = []
+
+            def _mock_stop_exec(args, stdin_text=None, **kwargs):
+                seen_cmds.append(list(args))
+                cp = MagicMock()
+                cp.returncode = 0
+                cp.stdout = "STOPPED_ENGINE:9999\n"
+                cp.stderr = ""
+                return cp
+
+            with (
+                patch.object(ctrl, "_run_colab", side_effect=_mock_stop_exec),
+                patch.object(ctrl, "_probe_and_keepalive", return_value=None),
+            ):
+                res = client.post(
+                    "/api/stop-engine",
+                    headers={"Origin": "http://localhost:8787"},
+                )
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["stopped"])
+            self.assertTrue(body["gpu_kept"])
+            # Must use `colab exec`, NEVER `colab stop`
+            self.assertTrue(any(cmd[0] == "exec" for cmd in seen_cmds))
+            self.assertFalse(any(cmd[0] == "stop" for cmd in seen_cmds))
+            with ctrl.lock:
+                self.assertFalse(ctrl.state["auto_enabled"])
+                self.assertTrue(ctrl.state["engine_stopped_by_user"])
+                self.assertEqual(ctrl.state["phase"], "engine_stopped")
+                self.assertFalse(ctrl.state["remote"]["vllm_alive"])
+
+            # 5. Consecutive deploy failure backoff & 3-strike auto-pause + ANSI stripping
+            with ctrl.lock:
+                ctrl.state["auto_enabled"] = True
+                ctrl._consecutive_deploy_failures = 0
+
+            def _mock_fail(args, stdin_text=None, **kwargs):
+                cp = MagicMock()
+                cp.returncode = 1
+                cp.stdout = "\x1b[0;31mCalledProcessError: simulated failure\x1b[0m\n"
+                cp.stderr = ""
+                return cp
+
+            with (
+                patch.object(
+                    ctrl,
+                    "_probe_and_keepalive",
+                    return_value={"gpu": {"name": "NVIDIA A100-SXM4-80GB", "mem_total_mib": 81920.0}, "vm": {"ram_total_gib": 83.5}},
+                ),
+                patch.object(ctrl, "_run_colab", side_effect=_mock_fail),
+            ):
+                for _ in range(3):
+                    self.assertFalse(ctrl.deploy_vllm_on_active_session(force_restart=False))
+
+            with ctrl.lock:
+                self.assertFalse(ctrl.state["auto_enabled"])
+                self.assertEqual(ctrl.state["phase"], "deploy_failed")
+                self.assertNotIn("\x1b[", ctrl.state["last_error"] or "")
+
+            # 6. Pre-flight hardware guard: SGLang + Qwen4 on Ampere A100 (sm_80) fails fast with clear guidance
+            ctrl.validate_and_update_config(
+                {
+                    "engine": "sglang",
+                    "model": "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+                    "served_model_name": "qwen4",
+                    "max_model_len": 131072,
+                    "gpu_chain": ["A100"],
+                }
+            )
+            with ctrl.lock:
+                ctrl.state["auto_enabled"] = True
+            with (
+                patch.object(
+                    ctrl,
+                    "_probe_and_keepalive",
+                    return_value={
+                        "gpu": {"name": "NVIDIA A100-SXM4-80GB", "mem_total_mib": 81920.0, "compute_cap": 8.0},
+                        "vm": {"ram_total_gib": 167.0},
+                    },
+                ),
+                patch.object(ctrl, "_run_colab") as mock_colab,
+            ):
+                ok_guard = ctrl.deploy_vllm_on_active_session(force_restart=True)
+            self.assertFalse(ok_guard)
+            mock_colab.assert_not_called()
+            with ctrl.lock:
+                self.assertFalse(ctrl.state["auto_enabled"])
+                self.assertEqual(ctrl.state["phase"], "deploy_failed")
+                self.assertIn("vLLM", ctrl.state["last_error"] or "")
+                ctrl.state["sessions"] = []
+                ctrl.state["engine_stopped_by_user"] = False
             self._reset_controller_defaults(ctrl)
 
 

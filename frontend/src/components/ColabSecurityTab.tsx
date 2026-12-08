@@ -17,6 +17,7 @@ import {
 import type { AppSnapshot, ColabSessionItem } from "../types";
 import { apiRequest } from "../lib/api";
 import {
+  ActionTooltip,
   Badge,
   Button,
   Card,
@@ -274,10 +275,12 @@ export function ColabOAuthDialog({
                     Cancel
                   </Button>
                 </DialogClose>
-                <Button type="button" onClick={startFlow} disabled={starting}>
-                  {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
-                  Generate Google Sign-In Link
-                </Button>
+                <ActionTooltip content="Generate a fresh 5-minute OAuth2 PKCE sign-in URL for Google Colab" wrap>
+                  <Button type="button" onClick={startFlow} disabled={starting}>
+                    {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
+                    Generate Google Sign-In Link
+                  </Button>
+                </ActionTooltip>
               </div>
             </div>
           ) : (
@@ -311,26 +314,32 @@ export function ColabOAuthDialog({
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button asChild size="sm">
-                      <a href={authUrl} target="_blank" rel="noopener noreferrer">
-                        Open Google Sign-In
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    </Button>
-                    <Button type="button" size="sm" variant="secondary" onClick={handleCopyUrl}>
-                      {copiedUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      {copiedUrl ? "Copied" : "Copy Link"}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={startFlow}
-                      disabled={starting || submitting}
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      Regenerate
-                    </Button>
+                    <ActionTooltip content="Open Google Sign-In in a new tab to approve Colab access">
+                      <Button asChild size="sm">
+                        <a href={authUrl} target="_blank" rel="noopener noreferrer">
+                          Open Google Sign-In
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      </Button>
+                    </ActionTooltip>
+                    <ActionTooltip content="Copy the Google Sign-In link if you prefer opening it in another browser profile">
+                      <Button type="button" size="sm" variant="secondary" onClick={handleCopyUrl}>
+                        {copiedUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedUrl ? "Copied" : "Copy Link"}
+                      </Button>
+                    </ActionTooltip>
+                    <ActionTooltip content="Invalidate this link and create a new 5-minute PKCE sign-in URL" wrap>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={startFlow}
+                        disabled={starting || submitting}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Regenerate
+                      </Button>
+                    </ActionTooltip>
                   </div>
                 )}
               </div>
@@ -383,10 +392,12 @@ export function ColabOAuthDialog({
                     Cancel
                   </Button>
                 </DialogClose>
-                <Button type="submit" disabled={submitting || isExpired || !authInput.trim()}>
-                  {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  Complete Login
-                </Button>
+                <ActionTooltip content="Exchange the verification code or callback URL and save Colab credentials" wrap>
+                  <Button type="submit" disabled={submitting || isExpired || !authInput.trim()}>
+                    {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                    Complete Login
+                  </Button>
+                </ActionTooltip>
               </div>
             </form>
           )}
@@ -601,23 +612,33 @@ export function ColabSecurityTab({
             ) : null}
 
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant={connectedEmail ? "secondary" : "default"}
-                className="flex-1"
-                onClick={() => setOauthOpen(true)}
+              <ActionTooltip
+                content={
+                  connectedEmail
+                    ? "Sign in again or switch to another Google Colab account via OAuth2 PKCE"
+                    : "Connect your Google Colab account via OAuth2 PKCE to allocate GPUs"
+                }
               >
-                <Link2 className="h-3.5 w-3.5" />
-                {connectedEmail ? "Switch / Re-authenticate Account" : "Connect Google Colab Account"}
-              </Button>
+                <Button
+                  variant={connectedEmail ? "secondary" : "default"}
+                  className="flex-1"
+                  onClick={() => setOauthOpen(true)}
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  {connectedEmail ? "Switch / Re-authenticate Account" : "Connect Google Colab Account"}
+                </Button>
+              </ActionTooltip>
 
               {connectedEmail ? (
                 <Dialog open={disconnectOpen} onOpenChange={handleDisconnectOpenChange}>
-                  <DialogTrigger asChild>
-                    <Button variant="destructive">
-                      <Unlink className="h-3.5 w-3.5" />
-                      Disconnect
-                    </Button>
-                  </DialogTrigger>
+                  <ActionTooltip content="Remove stored Google Colab OAuth credentials (warns if an active GPU is still billing)">
+                    <DialogTrigger asChild>
+                      <Button variant="destructive">
+                        <Unlink className="h-3.5 w-3.5" />
+                        Disconnect
+                      </Button>
+                    </DialogTrigger>
+                  </ActionTooltip>
                   {hasActiveRuntime ? (
                     <DialogContent
                       className="max-w-lg"
@@ -958,10 +979,12 @@ export function ColabSecurityTab({
                   placeholder="••••••••••••"
                 />
               </div>
-              <Button type="submit" variant="secondary" disabled={pwLoading || !newPassword}>
-                <KeyRound className="h-3.5 w-3.5" />
-                Update Password
-              </Button>
+              <ActionTooltip content="Save your new dashboard admin password (Argon2id hashed in PostgreSQL)" wrap>
+                <Button type="submit" variant="secondary" disabled={pwLoading || !newPassword}>
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Update Password
+                </Button>
+              </ActionTooltip>
             </form>
           </CardContent>
         </Card>

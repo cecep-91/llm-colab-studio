@@ -10,7 +10,7 @@ import {
 } from "recharts";
 import { Activity, ChevronDown, ChevronUp, Cpu, HardDrive, RefreshCw, Thermometer } from "lucide-react";
 import type { AppSnapshot } from "../types";
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui";
+import { ActionTooltip, Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui";
 
 export function TelemetryTab({
   snapshot,
@@ -24,6 +24,12 @@ export function TelemetryTab({
   const gpu = remote.gpu;
   const vm = remote.vm || {};
 
+  const engineTitle =
+    snapshot.config.engine === "sglang"
+      ? "SGLang"
+      : snapshot.config.engine === "llama_cpp"
+      ? "llama.cpp"
+      : "vLLM";
   const vramUsedGib = gpu ? (gpu.mem_used_mib / 1024).toFixed(1) : "0.0";
   const vramTotalGib = gpu ? (gpu.mem_total_mib / 1024).toFixed(1) : "-";
   const vramPct = gpu && gpu.mem_total_mib > 0 ? Math.round((gpu.mem_used_mib / gpu.mem_total_mib) * 100) : 0;
@@ -103,10 +109,12 @@ export function TelemetryTab({
           <div className="flex items-center gap-2">
             <Badge variant="outline">VRAM</Badge>
             <Badge variant="success">GPU Compute</Badge>
-            <Button size="sm" variant="secondary" onClick={onProbe}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              Probe Now
-            </Button>
+            <ActionTooltip content="Run an immediate GPU telemetry probe and keep-alive heartbeat on the active Colab runtime">
+              <Button size="sm" variant="secondary" onClick={onProbe}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Probe Now
+              </Button>
+            </ActionTooltip>
           </div>
         </CardHeader>
         <CardContent>
@@ -168,15 +176,17 @@ export function TelemetryTab({
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <div>
-            <CardTitle>vLLM Engine Output</CardTitle>
+            <CardTitle>{engineTitle} Engine Output</CardTitle>
             <CardDescription>
               Remote <code className="font-mono">/content/vllm.log</code> tail (PID {remote.vllm_pid ?? "-"})
             </CardDescription>
           </div>
-          <Button size="sm" variant="secondary" onClick={() => setShowLogs((v) => !v)}>
-            {showLogs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-            {showLogs ? "Hide Logs" : "Inspect Logs"}
-          </Button>
+          <ActionTooltip content={showLogs ? "Collapse remote engine logs" : "Expand live engine install and startup logs from the Colab VM"}>
+            <Button size="sm" variant="secondary" onClick={() => setShowLogs((v) => !v)}>
+              {showLogs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              {showLogs ? "Hide Logs" : "Inspect Logs"}
+            </Button>
+          </ActionTooltip>
         </CardHeader>
         {showLogs ? (
           <CardContent>

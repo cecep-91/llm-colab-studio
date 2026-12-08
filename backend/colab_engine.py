@@ -89,6 +89,16 @@ _TOS_ERROR_PATTERNS = (
 )
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove terminal ANSI color/cursor escape sequences from CLI output."""
+    if not text:
+        return ""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
 def _is_tos_error(text: str) -> bool:
     """Return True only for definite Terms of Service / precondition rejections, never generic HTTP 503 capacity hints."""
     if not text or _GENERIC_503_CAPACITY_RE.search(text):
@@ -273,8 +283,7 @@ DEFAULT_EXTRA_VLLM_ARGS = (
     "--enable-auto-tool-choice --tool-call-parser qwen3_coder"
 )
 DEFAULT_EXTRA_SGLANG_ARGS = (
-    "--mem-fraction-static 0.88 --attention-backend flashinfer "
-    "--reasoning-parser qwen3 --tool-call-parser qwen3_coder"
+    "--mem-fraction-static 0.88 --reasoning-parser auto --tool-call-parser auto"
 )
 DEFAULT_EXTRA_LLAMA_ARGS = (
     "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999"
@@ -597,6 +606,35 @@ try:
     except Exception:
         pass
 
+    def _reap_zombies():
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid <= 0:
+                    break
+            except ChildProcessError:
+                break
+            except Exception:
+                break
+
+    def _pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except Exception:
+            return False
+        try:
+            st = open(f"/proc/{pid}/stat").read()
+            rp = st.rfind(")")
+            if rp != -1:
+                fields = st[rp + 2 :].split()
+                if fields and fields[0] in ("Z", "X"):
+                    return False
+        except Exception:
+            pass
+        return True
+
+    _reap_zombies()
+
     for pid_file, alive_key, pid_key in (
         ("/content/vllm.pid", "vllm_alive", "vllm_pid"),
         ("/content/cloudflared.pid", "cf_alive", "cf_pid"),
@@ -604,9 +642,9 @@ try:
         if os.path.exists(pid_file):
             try:
                 pid = int(open(pid_file).read().strip())
-                os.kill(pid, 0)
-                res[alive_key] = True
-                res[pid_key] = pid
+                if _pid_alive(pid):
+                    res[alive_key] = True
+                    res[pid_key] = pid
             except Exception:
                 pass
 
@@ -664,6 +702,124 @@ def _extra_args_key_for_engine(engine: str) -> str:
     return "extra_vllm_args"
 
 
+def build_remote_stop_engine_code() -> str:
+    """Build remote Colab script to stop only the inference engine process (never stops the GPU VM)."""
+    return """
+import os, signal, time
+
+def _reap_zombies():
+    while True:
+        try:
+            wpid, _ = os.waitpid(-1, os.WNOHANG)
+            if wpid <= 0:
+                break
+        except ChildProcessError:
+            break
+        except Exception:
+            break
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except Exception:
+        return False
+    try:
+        st = open(f"/proc/{pid}/stat").read()
+        rp = st.rfind(")")
+        if rp != -1:
+            fields = st[rp + 2 :].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except Exception:
+        pass
+    return True
+
+def _stop_pid_tree(pid):
+    if not _pid_alive(pid):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(os.getpid()):
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return False
+    for _ in range(15):
+        _reap_zombies()
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.35)
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(os.getpid()):
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(0.3)
+    _reap_zombies()
+    return True
+
+_reap_zombies()
+stopped = []
+seen = set()
+my_pid = os.getpid()
+
+for pid_file in ("/content/vllm.pid", "/content/engine.pid"):
+    if os.path.exists(pid_file):
+        try:
+            pid = int(open(pid_file).read().strip())
+            if pid > 1 and pid != my_pid and pid not in seen:
+                seen.add(pid)
+                if _stop_pid_tree(pid):
+                    stopped.append(pid)
+        except Exception:
+            pass
+        try:
+            os.remove(pid_file)
+        except Exception:
+            pass
+
+# Also clean up any detached inference server or active engine install subprocesses
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid <= 1 or pid == my_pid or pid in seen:
+        continue
+    try:
+        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "replace")
+    except Exception:
+        continue
+    if any(
+        needle in cmdline
+        for needle in (
+            "vllm serve",
+            "vllm.entrypoints",
+            "sglang.launch_server",
+            "llama-server",
+            "/opt/sglang-venv",
+            "/opt/vllm-venv",
+        )
+    ):
+        seen.add(pid)
+        if _stop_pid_tree(pid):
+            stopped.append(pid)
+
+with open("/content/vllm.log", "a") as lf:
+    lf.write("[bootstrap] Engine stopped by user (pids=" + str(stopped) + "); GPU VM remains active.\\n")
+print("STOPPED_ENGINE:" + ",".join(str(p) for p in stopped))
+""".strip()
+
+
 def build_remote_vllm_launch_code(
     model: str,
     served_name: str,
@@ -709,24 +865,76 @@ cfg = json.loads({payload!r})
 env = None
 _hf_tok = ""
 _vllm_key = ""
+
+def _reap_zombies():
+    while True:
+        try:
+            wpid, _ = os.waitpid(-1, os.WNOHANG)
+            if wpid <= 0:
+                break
+        except ChildProcessError:
+            break
+        except Exception:
+            break
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except Exception:
+        return False
+    try:
+        st = open(f"/proc/{{pid}}/stat").read()
+        rp = st.rfind(")")
+        if rp != -1:
+            fields = st[rp + 2 :].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except Exception:
+        pass
+    return True
+
+def _kill_pid_tree(pid):
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(os.getpid()):
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return
+    for _ in range(25):
+        _reap_zombies()
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.4)
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(os.getpid()):
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(0.3)
+    _reap_zombies()
+
 try:
+    _reap_zombies()
     if os.path.exists("/content/vllm.pid"):
         try:
             old_pid = int(open("/content/vllm.pid").read().strip())
-            os.kill(old_pid, 0)
-            if cfg["force_restart"]:
-                os.kill(old_pid, signal.SIGTERM)
-                for _ in range(25):
-                    time.sleep(0.4)
-                    try:
-                        os.kill(old_pid, 0)
-                    except ProcessLookupError:
-                        break
-            else:
-                print("ALREADY_RUNNING:" + str(old_pid))
-                raise SystemExit(0)
-        except ProcessLookupError:
-            pass
+            if _pid_alive(old_pid):
+                if cfg["force_restart"]:
+                    _kill_pid_tree(old_pid)
+                else:
+                    print("ALREADY_RUNNING:" + str(old_pid))
+                    raise SystemExit(0)
         except SystemExit:
             raise
         except Exception:
@@ -740,31 +948,87 @@ try:
     if _vllm_key:
         env["VLLM_API_KEY"] = _vllm_key
 
-    if not shutil.which("vllm"):
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing vLLM on Colab runtime...\\n")
-            lf.flush()
-            installer = ["uv", "pip", "install", "--system", "-U", "vllm"] if shutil.which("uv") else ["pip", "install", "-qU", "vllm"]
-            subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
-
     extra_tokens = list(cfg["extra_tokens"])
     has_explicit_quant = "--quantization" in extra_tokens or "--dtype" in extra_tokens
     has_prebaked_quant = has_explicit_quant
-    if not has_prebaked_quant:
-        req = None
-        try:
-            req = urllib.request.Request("https://huggingface.co/" + cfg["model"] + "/raw/main/config.json")
-            if _hf_tok:
-                req.add_header("Authorization", "Bearer " + _hf_tok)
-            remote_cfg = json.loads(urllib.request.urlopen(req, timeout=12).read().decode())
+    is_qwen4 = "qwen4" in cfg["model"].lower()
+    req = None
+    try:
+        req = urllib.request.Request("https://huggingface.co/" + cfg["model"] + "/raw/main/config.json")
+        if _hf_tok:
+            req.add_header("Authorization", "Bearer " + _hf_tok)
+        remote_cfg = json.loads(urllib.request.urlopen(req, timeout=12).read().decode())
+        if not has_prebaked_quant:
             has_prebaked_quant = bool(remote_cfg.get("quantization_config"))
-        except Exception:
+        archs = remote_cfg.get("architectures") or []
+        mtype = str(remote_cfg.get("model_type") or "").lower()
+        if mtype.startswith("qwen4") or any("qwen4" in str(a).lower() for a in archs):
+            is_qwen4 = True
+    except Exception:
+        if not has_prebaked_quant:
             has_prebaked_quant = "fp8" in cfg["model"].lower()
-        finally:
-            req = None
+    finally:
+        req = None
+
+    venv_dir = "/opt/vllm-venv"
+    venv_py = venv_dir + "/bin/python"
+    venv_vllm = venv_dir + "/bin/vllm"
+
+    def _vllm_supports_qwen4(py_exe):
+        if not os.path.exists(py_exe):
+            return False
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import vllm.model_executor.models.registry as r; import inspect; src=inspect.getsource(r); raise SystemExit(0 if 'Qwen4MoeForConditionalGeneration' in src else 1)"],
+                capture_output=True, text=True, timeout=20, shell=False
+            )
+            return chk.returncode == 0
+        except Exception:
+            return False
+
+    vllm_bin = None
+    if is_qwen4:
+        if os.path.exists(venv_vllm) and _vllm_supports_qwen4(venv_py):
+            vllm_bin = venv_vllm
+        else:
+            with open("/content/vllm.log", "a") as lf:
+                lf.write("[bootstrap] Installing vLLM nightly (Qwen4 support) into isolated Python 3.12 venv (/opt/vllm-venv)...\\n")
+                lf.flush()
+                if not shutil.which("uv"):
+                    subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
+                if not os.path.exists(venv_py):
+                    subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
+                subprocess.check_call(
+                    [
+                        "uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U",
+                        "vllm", "tiktoken", "--torch-backend=auto",
+                        "--extra-index-url", "https://wheels.vllm.ai/nightly",
+                    ],
+                    stdout=lf, stderr=lf, shell=False,
+                )
+            vllm_bin = venv_vllm
+        env["VLLM_ENGINE_READY_TIMEOUT_S"] = "1800"
+    else:
+        if os.path.exists(venv_vllm):
+            vllm_bin = venv_vllm
+        elif shutil.which("vllm"):
+            vllm_bin = shutil.which("vllm")
+        else:
+            with open("/content/vllm.log", "a") as lf:
+                lf.write("[bootstrap] Installing vLLM into isolated Python 3.12 venv (/opt/vllm-venv)...\\n")
+                lf.flush()
+                if not shutil.which("uv"):
+                    subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
+                if not os.path.exists(venv_py):
+                    subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
+                subprocess.check_call(
+                    ["uv", "pip", "install", "--python", venv_py, "-U", "vllm", "tiktoken"],
+                    stdout=lf, stderr=lf, shell=False,
+                )
+            vllm_bin = venv_vllm
 
     cmd = [
-        "vllm", "serve", cfg["model"],
+        vllm_bin, "serve", cfg["model"],
         "--served-model-name", cfg["served_name"],
         "--host", "127.0.0.1",
         "--port", "8000",
@@ -777,6 +1041,8 @@ try:
         cmd.extend(["--kv-cache-dtype", "auto"])
     if not has_prebaked_quant:
         cmd.extend(["--quantization", "fp8"])
+    if is_qwen4 and "--trust-remote-code" not in extra_tokens:
+        cmd.append("--trust-remote-code")
     cmd.extend(extra_tokens)
 
     with open("/content/vllm.log", "a") as lf:
@@ -838,31 +1104,83 @@ def build_remote_sglang_launch_code(
         }
     )
     return f"""
-import importlib.util, json, os, shutil, signal, subprocess, time
+import json, os, shutil, signal, subprocess, time, urllib.request
 
 cfg = json.loads({payload!r})
 env = None
 cmd = []
 _hf_tok = ""
 _vllm_key = ""
+
+def _reap_zombies():
+    while True:
+        try:
+            wpid, _ = os.waitpid(-1, os.WNOHANG)
+            if wpid <= 0:
+                break
+        except ChildProcessError:
+            break
+        except Exception:
+            break
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except Exception:
+        return False
+    try:
+        st = open(f"/proc/{{pid}}/stat").read()
+        rp = st.rfind(")")
+        if rp != -1:
+            fields = st[rp + 2 :].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except Exception:
+        pass
+    return True
+
+def _kill_pid_tree(pid):
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(os.getpid()):
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return
+    for _ in range(25):
+        _reap_zombies()
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.4)
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(os.getpid()):
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(0.3)
+    _reap_zombies()
+
 try:
+    _reap_zombies()
     if os.path.exists("/content/vllm.pid"):
         try:
             old_pid = int(open("/content/vllm.pid").read().strip())
-            os.kill(old_pid, 0)
-            if cfg["force_restart"]:
-                os.kill(old_pid, signal.SIGTERM)
-                for _ in range(25):
-                    time.sleep(0.4)
-                    try:
-                        os.kill(old_pid, 0)
-                    except ProcessLookupError:
-                        break
-            else:
-                print("ALREADY_RUNNING:" + str(old_pid))
-                raise SystemExit(0)
-        except ProcessLookupError:
-            pass
+            if _pid_alive(old_pid):
+                if cfg["force_restart"]:
+                    _kill_pid_tree(old_pid)
+                else:
+                    print("ALREADY_RUNNING:" + str(old_pid))
+                    raise SystemExit(0)
         except SystemExit:
             raise
         except Exception:
@@ -876,18 +1194,90 @@ try:
     if _vllm_key:
         env["SGLANG_API_KEY"] = _vllm_key
 
-    if importlib.util.find_spec("sglang") is None:
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing SGLang on Colab runtime...\\n")
-            lf.flush()
-            installer = (
-                ["uv", "pip", "install", "--system", "-U", "sglang[all]"]
-                if shutil.which("uv")
-                else ["pip", "install", "-qU", "sglang[all]"]
+    is_qwen4 = "qwen4" in cfg["model"].lower()
+    req = None
+    try:
+        req = urllib.request.Request("https://huggingface.co/" + cfg["model"] + "/raw/main/config.json")
+        if _hf_tok:
+            req.add_header("Authorization", "Bearer " + _hf_tok)
+        remote_cfg = json.loads(urllib.request.urlopen(req, timeout=12).read().decode())
+        archs = remote_cfg.get("architectures") or []
+        mtype = str(remote_cfg.get("model_type") or "").lower()
+        if mtype.startswith("qwen4") or any("qwen4" in str(a).lower() for a in archs):
+            is_qwen4 = True
+    except Exception:
+        pass
+    finally:
+        req = None
+
+    venv_dir = "/opt/sglang-venv"
+    venv_py = venv_dir + "/bin/python"
+
+    def _has_sglang(py_exe):
+        if not os.path.exists(py_exe):
+            return False
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sglang') else 1)"],
+                capture_output=True, text=True, timeout=15, shell=False,
             )
-            subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
+            return chk.returncode == 0
+        except Exception:
+            return False
+
+    def _sglang_has_qwen4(py_exe):
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sglang.srt.function_call.qwen4_detector') else 1)"],
+                capture_output=True, text=True, timeout=15, shell=False,
+            )
+            return chk.returncode == 0
+        except Exception:
+            return False
+
+    if not _has_sglang(venv_py):
+        with open("/content/vllm.log", "a") as lf:
+            lf.write("[bootstrap] Installing SGLang into isolated Python 3.12 venv (/opt/sglang-venv)...\\n")
+            lf.flush()
+            if not shutil.which("uv"):
+                subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
+            if not os.path.exists(venv_py):
+                subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
+            subprocess.check_call(
+                ["uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U", "sglang[all]", "tiktoken"],
+                stdout=lf, stderr=lf, shell=False,
+            )
+
+    if is_qwen4 and not _sglang_has_qwen4(venv_py):
+        with open("/content/vllm.log", "a") as lf:
+            lf.write("[bootstrap] Applying official SGLang Qwen4 day-0 support overlay (PR #55182)...\\n")
+            lf.flush()
+            q4_repo = "/opt/sglang-qwen4"
+            if not os.path.isdir(q4_repo + "/.git"):
+                os.makedirs(q4_repo, exist_ok=True)
+                subprocess.check_call(["git", "init", q4_repo], stdout=lf, stderr=lf, shell=False)
+                subprocess.check_call(
+                    ["git", "-C", q4_repo, "remote", "add", "origin", "https://github.com/sgl-project/sglang.git"],
+                    stdout=lf, stderr=lf, shell=False,
+                )
+            subprocess.check_call(
+                ["git", "-C", q4_repo, "fetch", "--depth", "1", "origin", "refs/pull/55182/head"],
+                stdout=lf, stderr=lf, shell=False,
+            )
+            subprocess.check_call(
+                ["git", "-C", q4_repo, "checkout", "--detach", "FETCH_HEAD"],
+                stdout=lf, stderr=lf, shell=False,
+            )
+            subprocess.check_call(
+                ["uv", "pip", "install", "--python", venv_py, "--no-deps", "--no-build-isolation", "-e", q4_repo + "/python"],
+                stdout=lf, stderr=lf, shell=False,
+            )
 
     safe_cmd = list(cfg["cmd_argv"])
+    if safe_cmd and safe_cmd[0] == "python3":
+        safe_cmd[0] = venv_py
+    if is_qwen4 and "--trust-remote-code" not in safe_cmd:
+        safe_cmd.append("--trust-remote-code")
     cmd = list(safe_cmd)
     if _vllm_key:
         cmd.extend(["--api-key", _vllm_key])
@@ -911,7 +1301,7 @@ finally:
     _hf_tok = ""
     _vllm_key = ""
     del cfg, env, cmd, _hf_tok, _vllm_key
-    for _k in ("api", "rel_req"):
+    for _k in ("api", "rel_req", "req"):
         globals().pop(_k, None)
 """.strip()
 
@@ -967,23 +1357,74 @@ cmd = []
 _hf_tok = ""
 _vllm_key = ""
 try:
+    def _reap_zombies():
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid <= 0:
+                    break
+            except ChildProcessError:
+                break
+            except Exception:
+                break
+
+    def _pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except Exception:
+            return False
+        try:
+            st = open(f"/proc/{{pid}}/stat").read()
+            rp = st.rfind(")")
+            if rp != -1:
+                fields = st[rp + 2 :].split()
+                if fields and fields[0] in ("Z", "X"):
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _kill_pid_tree(pid):
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgid(os.getpid()):
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                return
+        for _ in range(25):
+            _reap_zombies()
+            if not _pid_alive(pid):
+                return
+            time.sleep(0.4)
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgid(os.getpid()):
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        time.sleep(0.3)
+        _reap_zombies()
+
+    _reap_zombies()
     if os.path.exists("/content/vllm.pid"):
         try:
             old_pid = int(open("/content/vllm.pid").read().strip())
-            os.kill(old_pid, 0)
-            if cfg["force_restart"]:
-                os.kill(old_pid, signal.SIGTERM)
-                for _ in range(25):
-                    time.sleep(0.4)
-                    try:
-                        os.kill(old_pid, 0)
-                    except ProcessLookupError:
-                        break
-            else:
-                print("ALREADY_RUNNING:" + str(old_pid))
-                raise SystemExit(0)
-        except ProcessLookupError:
-            pass
+            if _pid_alive(old_pid):
+                if cfg["force_restart"]:
+                    _kill_pid_tree(old_pid)
+                else:
+                    print("ALREADY_RUNNING:" + str(old_pid))
+                    raise SystemExit(0)
         except SystemExit:
             raise
         except Exception:
@@ -1031,8 +1472,9 @@ try:
                 chosen_url = ""
                 chosen_name = ""
                 for pattern in (
-                    lambda n: "bin-ubuntu-x64" in n and "cuda" in n and (n.endswith(".tar.gz") or n.endswith(".zip")),
-                    lambda n: "ubuntu-x64" in n and "vulkan" not in n and "rocm" not in n and (n.endswith(".tar.gz") or n.endswith(".zip")),
+                    lambda n: n.startswith("llama-") and "bin-ubuntu-cuda-12." in n and "-x64.tar.gz" in n,
+                    lambda n: n.startswith("llama-") and "bin-ubuntu-cuda-" in n and "-x64.tar.gz" in n,
+                    lambda n: n.startswith("llama-") and "bin-ubuntu-cuda-" in n and "-x64.zip" in n,
                 ):
                     for a in assets:
                         aname = str(a.get("name") or "").lower()
@@ -1084,6 +1526,15 @@ try:
                     if os.path.exists(arch_path):
                         os.remove(arch_path)
                     llama_bin = _find_llama_server()
+                    if llama_bin:
+                        test_env = env.copy()
+                        bdir = os.path.dirname(os.path.realpath(llama_bin))
+                        test_env["LD_LIBRARY_PATH"] = bdir + ":/usr/local/cuda/lib64:" + test_env.get("LD_LIBRARY_PATH", "")
+                        chk = subprocess.run([llama_bin, "--version"], env=test_env, capture_output=True, text=True, timeout=15, shell=False)
+                        if chk.returncode != 0:
+                            lf.write("[bootstrap] Prebuilt llama-server check failed (" + (chk.stderr or chk.stdout)[:200] + "); falling back to CUDA source build...\\n")
+                            lf.flush()
+                            llama_bin = None
                     installed_prebuilt = bool(llama_bin)
             except Exception as exc:
                 lf.write("[bootstrap] Prebuilt llama-server download unavailable (" + str(exc) + "); building CUDA binary...\\n")
@@ -1118,7 +1569,8 @@ try:
 
     bin_dir = os.path.dirname(os.path.realpath(llama_bin))
     existing_ld = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = bin_dir + (":" + existing_ld if existing_ld else "")
+    ld_parts = [bin_dir, "/usr/local/cuda/lib64"] + ([existing_ld] if existing_ld else [])
+    env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
 
     if importlib.util.find_spec("huggingface_hub") is None:
         with open("/content/vllm.log", "a") as lf:
@@ -1322,6 +1774,7 @@ class ColabEngineController:
             "telemetry_history": [],
             "tunnel": {"running": False, "local_url": None, "bind_hosts": ["127.0.0.1"], "pid": None},
             "oauth_flow": {"pending": False, "auth_url": None, "error": None},
+            "engine_stopped_by_user": False,
             "events": [],
             "last_error": None,
         }
@@ -1331,6 +1784,7 @@ class ColabEngineController:
         self._session_started_ts: float | None = None
         self._session_start_cu: float | None = None
         self._last_active_ts: float | None = None
+        self._consecutive_deploy_failures: int = 0
         self.reload_env(quiet=True)
         self._recompute_concurrency()
 
@@ -1346,12 +1800,13 @@ class ColabEngineController:
                     self.state["phase"] = "autostart_queued"
 
     def log(self, msg: str, level: str = "info") -> None:
+        clean_msg = strip_ansi(str(msg or "")).strip()
         stamp = time.strftime("%H:%M:%S")
-        entry = {"time": stamp, "level": level, "msg": msg}
+        entry = {"time": stamp, "level": level, "msg": clean_msg}
         with self.lock:
             self.state["events"] = ([entry] + self.state["events"])[:100]
             if level == "error":
-                self.state["last_error"] = msg
+                self.state["last_error"] = clean_msg
 
     def reload_env(self, quiet: bool = False) -> dict[str, Any]:
         file_vals = load_dotenv_file(self.env_path)
@@ -2950,8 +3405,13 @@ class ColabEngineController:
                     now_ready = bool(data.get("vllm_ready"))
                     if now_ready:
                         self.state["phase"] = "serving"
+                        self.state["engine_stopped_by_user"] = False
                     elif data.get("vllm_alive"):
                         self.state["phase"] = "loading_model"
+                    elif self.state.get("phase") in ("serving", "loading_model"):
+                        self.state["phase"] = (
+                            "engine_stopped" if self.state.get("engine_stopped_by_user") else "idle"
+                        )
                     if point["gpu_util_pct"] >= 5.0 or (now_ready and not prev_ready):
                         self._last_active_ts = time.time()
                 self._sync_cost_guard_tracking()
@@ -3044,11 +3504,52 @@ class ColabEngineController:
                 proc.kill()
         self._refresh_tunnel_status()
 
+    def stop_remote_engine(self) -> dict[str, Any]:
+        """Stop only the inference model server on the active Colab GPU VM without stopping the VM."""
+        with self.lock:
+            sess_name = str(self.config["session_name"])
+            has_sess = any(s.get("name") == sess_name for s in self.state["sessions"])
+            self.state["auto_enabled"] = False
+            self.state["engine_stopped_by_user"] = True
+            self.state["next_retry_ts"] = None
+            self._consecutive_deploy_failures = 0
+            if has_sess:
+                self.state["phase"] = "stopping_engine"
+            else:
+                self.state["phase"] = "idle"
+
+        if not has_sess:
+            self.log("No active Colab GPU session to stop model server on.", "warn")
+            return {"ok": True, "stopped": False, "gpu_kept": False}
+
+        cp = self._run_colab(
+            ["exec", "-s", sess_name, "--timeout", "40"],
+            stdin_text=build_remote_stop_engine_code(),
+            timeout=50,
+        )
+        raw_out = strip_ansi(f"{cp.stdout}\n{cp.stderr}").strip()
+        if cp.returncode != 0:
+            self.log(f"Stop model server returned warning: {raw_out[-240:]}", "warn")
+        else:
+            self.log(f"Stopped model server on '{sess_name}' (Colab GPU VM remains active).")
+
+        with self.lock:
+            self.state["remote"]["vllm_alive"] = False
+            self.state["remote"]["vllm_ready"] = False
+            self.state["remote"]["vllm_pid"] = None
+            self.state["remote"]["models"] = []
+            self.state["phase"] = "engine_stopped"
+
+        self._probe_and_keepalive(sess_name)
+        return {"ok": True, "stopped": True, "gpu_kept": True}
+
     def stop_remote_session(self, session_name: str | None = None) -> None:
         with self.lock:
             target = session_name or self.config["session_name"]
             if target == self.config["session_name"]:
                 self.state["auto_enabled"] = False
+                self.state["engine_stopped_by_user"] = False
+                self._consecutive_deploy_failures = 0
                 self.state["phase"] = "stopping"
         self.stop_tunnel()
         cp = self._run_colab(["stop", "-s", target], timeout=35)
@@ -3061,6 +3562,9 @@ class ColabEngineController:
     def deploy_vllm_on_active_session(self, force_restart: bool = False) -> bool:
         self.reload_env(quiet=True)
         with self.lock:
+            self.state["engine_stopped_by_user"] = False
+            if force_restart:
+                self._consecutive_deploy_failures = 0
             cfg = dict(self.config)
             ev = dict(self.env_vars)
             sess_name = cfg["session_name"]
@@ -3097,6 +3601,28 @@ class ColabEngineController:
             effective_seqs = int(cfg["max_num_seqs"])
             served_name = str(cfg["served_model_name"])
             engine = normalize_engine(str(cfg.get("engine") or "vllm"))
+
+        # Pre-flight hardware check: SGLang's Qwen4 FP8 Triton kernels require Hopper/Blackwell (sm_89+)
+        compute_cap = float(gpu_info.get("compute_cap") or 0.0)
+        if (
+            engine == "sglang"
+            and "qwen4" in str(cfg.get("model") or "").lower()
+            and 0.0 < compute_cap < 8.9
+        ):
+            gpu_label = str(gpu_info.get("name") or assigned_hw or "this GPU")
+            self.log(
+                f"SGLang Qwen4 FP8 kernels require Hopper/Blackwell GPUs (H100/G4, sm_89+); "
+                f"active GPU is {gpu_label} (sm_{int(round(compute_cap * 10))}). "
+                "Switch Inference Engine to vLLM (Marlin FP8) or llama.cpp (GGUF).",
+                "error",
+            )
+            with self.lock:
+                self.state["auto_enabled"] = False
+                self.state["next_retry_ts"] = None
+                self.state["phase"] = "deploy_failed"
+            return False
+
+        with self.lock:
             self.state["phase"] = "bootstrapping_vllm"
 
         eff_extra = self._effective_extra_args(cfg, rec)
@@ -3143,11 +3669,36 @@ class ColabEngineController:
             exec_timeout = 600
 
         cp = self._run_colab(["exec", "-s", sess_name, "--timeout", str(exec_timeout)], stdin_text=code, timeout=exec_timeout + 20)
-        out = (cp.stdout + "\n" + cp.stderr).strip()
+        out = strip_ansi((cp.stdout + "\n" + cp.stderr)).strip()
         if cp.returncode != 0:
-            self.log(f"{engine_label} launch failed: {out[-300:]}", "error")
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            concise = " | ".join(lines[-3:]) if lines else f"exit code {cp.returncode}"
+            if len(concise) > 320:
+                concise = concise[-320:]
+            self.log(f"{engine_label} launch failed: {concise}", "error")
+            with self.lock:
+                self._consecutive_deploy_failures += 1
+                fails = self._consecutive_deploy_failures
+                if fails >= 3:
+                    self.state["auto_enabled"] = False
+                    self.state["next_retry_ts"] = None
+                    self.state["phase"] = "deploy_failed"
+                else:
+                    wait_s = min(300, 20 * (2 ** (fails - 1)))
+                    self.state["next_retry_ts"] = int(time.time() + wait_s)
+                    self.state["phase"] = "deploy_failed"
+            if fails >= 3:
+                self.log(
+                    f"Paused auto-deploy after {fails} consecutive {engine_label} launch failures. "
+                    "Inspect logs in Telemetry & GPU or adjust settings, then retry.",
+                    "warn",
+                )
             return False
 
+        with self.lock:
+            self._consecutive_deploy_failures = 0
+            self.state["next_retry_ts"] = None
+            self.state["last_error"] = None
         self.log(f"{engine_label} active as '{served_name}' ({out.splitlines()[-1] if out else 'ok'}).")
         if cfg["auto_tunnel"]:
             self.start_tunnel()
@@ -3352,7 +3903,10 @@ class ColabEngineController:
         with self.lock:
             self.state["auto_enabled"] = enabled
             self.state["next_retry_ts"] = None
-            if not enabled and self.state["phase"].startswith(("assigning", "waiting")):
+            if enabled:
+                self.state["engine_stopped_by_user"] = False
+                self._consecutive_deploy_failures = 0
+            elif self.state["phase"].startswith(("assigning", "waiting")):
                 self.state["phase"] = "idle"
         self.log("Auto-provisioner enabled." if enabled else "Auto-provisioner paused.")
         self.wake_event.set()
@@ -3398,12 +3952,23 @@ class ColabEngineController:
                 if has_active_target and auto_tun and not tun_alive:
                     self.start_tunnel()
 
-                # Auto-upgrade running vLLM if it was started under old HF model name instead of clean served_model_name
-                if has_active_target and vllm_alive and loaded_models and served_name not in loaded_models:
-                    self.log(f"Switching live vLLM served alias from {loaded_models[0]} -> '{served_name}'...")
+                # Auto-upgrade running engine only when auto-provisioner is active and not in retry backoff
+                with self.lock:
+                    user_stopped_engine = bool(self.state.get("engine_stopped_by_user"))
+                    cur_next_retry = self.state.get("next_retry_ts")
+                if (
+                    auto_on
+                    and not user_stopped_engine
+                    and (cur_next_retry is None or time.time() >= cur_next_retry)
+                    and has_active_target
+                    and vllm_alive
+                    and loaded_models
+                    and served_name not in loaded_models
+                ):
+                    self.log(f"Switching live model served alias from {loaded_models[0]} -> '{served_name}'...")
                     self.deploy_vllm_on_active_session(force_restart=True)
 
-                needs_provision = not has_active_target or not vllm_alive
+                needs_provision = (not has_active_target) or (not vllm_alive and not user_stopped_engine)
                 gpu_avail = self.get_gpu_availability()
                 eligible_to_provision = has_active_target or bool(gpu_avail["can_launch"])
                 if not has_active_target and not gpu_avail["can_launch"] and gpu_avail["subscription_tier"] != "UNLINKED" and auto_on:

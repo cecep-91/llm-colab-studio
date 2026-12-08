@@ -326,6 +326,7 @@ export interface AppSnapshot {
       auth_url: string | null;
       error: string | null;
     };
+    engine_stopped_by_user?: boolean;
     events: Array<{ time: string; level: string; msg: string }>;
     last_error: string | null;
   };

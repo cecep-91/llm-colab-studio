@@ -16,6 +16,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Terminal,
   Users,
   Wallet,
@@ -25,6 +26,7 @@ import type { AppSnapshot, EngineId, GpuTier } from "../types";
 import { apiRequest } from "../lib/api";
 import { ColabOAuthDialog } from "./ColabSecurityTab";
 import {
+  ActionTooltip,
   Badge,
   Button,
   Card,
@@ -127,7 +129,28 @@ function humanPhase(
   if (phase === "loading_model" || phase === "bootstrapping_vllm" || phase === "bootstrapping_engine") {
     return {
       title: `Loading Weights into ${engineShort}`,
-      subtitle: "Initializing GPU kernels and allocating KV cache blocks (~25–60 seconds).",
+      subtitle: "Installing engine dependencies or loading model weights into GPU memory (~25 to 90 seconds).",
+      tone: "warning",
+    };
+  }
+  if (phase === "stopping_engine") {
+    return {
+      title: `Stopping ${engineShort}`,
+      subtitle: "Terminating the model process and freeing GPU VRAM. Your Colab GPU VM stays allocated.",
+      tone: "warning",
+    };
+  }
+  if (phase === "engine_stopped") {
+    return {
+      title: "Model Server Stopped (GPU Warm)",
+      subtitle: "Your Colab GPU VM is still running with 0% VRAM allocated. Deploy a model or switch settings anytime.",
+      tone: "default",
+    };
+  }
+  if (phase === "deploy_failed") {
+    return {
+      title: `${engineShort} Launch Failed`,
+      subtitle: "Check the Activity Feed or Telemetry & GPU logs, adjust settings if needed, then deploy again.",
       tone: "warning",
     };
   }
@@ -172,6 +195,7 @@ export function OverviewTab({
   busyAction,
   onToggleAuto,
   onRestartEngine,
+  onStopModel,
   onStopInstance,
   onRefresh,
   onToast,
@@ -180,6 +204,7 @@ export function OverviewTab({
   busyAction: string | null;
   onToggleAuto: (enabled: boolean) => void;
   onRestartEngine: () => void;
+  onStopModel: () => void;
   onStopInstance: () => void;
   onRefresh: () => void;
   onToast: (msg: string) => void;
@@ -328,25 +353,29 @@ export function OverviewTab({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <Button asChild size="sm">
-              <a
-                href="https://colab.research.google.com/"
-                target="_blank"
-                rel="noopener noreferrer"
+            <ActionTooltip content="Opens Google Colab in a new tab so you can accept Google Colab Terms of Service once">
+              <Button asChild size="sm">
+                <a
+                  href="https://colab.research.google.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open Google Colab (Accept ToS)
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </Button>
+            </ActionTooltip>
+            <ActionTooltip content="Re-check Google Colab account status and GPU eligibility" wrap>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busyAction !== null}
+                onClick={onRefresh}
               >
-                Open Google Colab (Accept ToS)
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={busyAction !== null}
-              onClick={onRefresh}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Check Again
-            </Button>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Check Again
+              </Button>
+            </ActionTooltip>
           </div>
         </div>
       ) : null}
@@ -372,10 +401,12 @@ export function OverviewTab({
             </div>
           </div>
           <div className="shrink-0">
-            <Button size="sm" onClick={() => setOauthOpen(true)}>
-              <Link2 className="h-3.5 w-3.5" />
-              Connect Google Account
-            </Button>
+            <ActionTooltip content="Sign in with Google OAuth2 PKCE to connect your Google Colab account">
+              <Button size="sm" onClick={() => setOauthOpen(true)}>
+                <Link2 className="h-3.5 w-3.5" />
+                Connect Google Account
+              </Button>
+            </ActionTooltip>
           </div>
         </div>
       ) : showGpuIneligibleBanner ? (
@@ -400,10 +431,12 @@ export function OverviewTab({
             </div>
           </div>
           <div className="shrink-0">
-            <Button size="sm" variant="secondary" onClick={() => setOauthOpen(true)}>
-              <Link2 className="h-3.5 w-3.5" />
-              Switch Google Account
-            </Button>
+            <ActionTooltip content="Switch to a different Google Colab account with eligible GPU access">
+              <Button size="sm" variant="secondary" onClick={() => setOauthOpen(true)}>
+                <Link2 className="h-3.5 w-3.5" />
+                Switch Google Account
+              </Button>
+            </ActionTooltip>
           </div>
         </div>
       ) : null}
@@ -453,58 +486,150 @@ export function OverviewTab({
             <p className="text-xs text-muted-foreground">{phaseMeta.subtitle}</p>
           </div>
 
-          {/* State-exclusive controls: never render Launch alongside Online */}
+          {/* State-exclusive controls with clear hover tooltips explaining each action */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {isReady ? (
               <>
-                <Button
-                  onClick={() => copyValue("hero-url", baseUrl, "OpenAI Base URL")}
+                <ActionTooltip content="Copy the OpenAI-compatible API Base URL for Roo Code, Cursor, Continue, or Open WebUI">
+                  <Button
+                    onClick={() => copyValue("hero-url", baseUrl, "OpenAI Base URL")}
+                  >
+                    {copiedKey === "hero-url" ? (
+                      <Check className="h-4 w-4" />
+                    ) : (
+                      <Copy className="h-4 w-4" />
+                    )}
+                    Copy Base URL
+                  </Button>
+                </ActionTooltip>
+                <ActionTooltip
+                  content={
+                    !canLaunch
+                      ? launchBlockReason
+                      : `Restart only the ${engineMeta.short} model server on this GPU VM with your saved settings (keeps your Colab GPU allocated)`
+                  }
+                  wrap
                 >
-                  {copiedKey === "hero-url" ? (
-                    <Check className="h-4 w-4" />
-                  ) : (
-                    <Copy className="h-4 w-4" />
-                  )}
-                  Copy Base URL
-                </Button>
-                <Button
-                  variant="secondary"
-                  disabled={busyAction !== null || !canLaunch}
-                  title={!canLaunch ? launchBlockReason : undefined}
-                  onClick={onRestartEngine}
+                  <Button
+                    variant="secondary"
+                    disabled={busyAction !== null || !canLaunch}
+                    onClick={onRestartEngine}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restart {engineMeta.short}
+                  </Button>
+                </ActionTooltip>
+                <ActionTooltip
+                  content={`Stop only the ${engineMeta.short} model server to free GPU VRAM or switch models. Keeps your Colab GPU VM warm and allocated.`}
+                  wrap
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Restart {engineMeta.short}
-                </Button>
+                  <Button
+                    variant="outline"
+                    disabled={busyAction !== null}
+                    onClick={onStopModel}
+                  >
+                    {busyAction === "stop-engine" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="h-3.5 w-3.5" />
+                    )}
+                    Stop Model
+                  </Button>
+                </ActionTooltip>
               </>
-            ) : state.auto_enabled ? (
-              <Button
-                variant="secondary"
-                disabled={busyAction !== null}
-                onClick={() => onToggleAuto(false)}
-              >
-                <Pause className="h-3.5 w-3.5" />
-                Pause Provisioner
-              </Button>
             ) : (
-              <Button
-                disabled={busyAction !== null || !canLaunch}
-                title={!canLaunch ? launchBlockReason : undefined}
-                onClick={() => onToggleAuto(true)}
-              >
-                <Play className="h-3.5 w-3.5" />
-                Launch Runtime
-              </Button>
+              <>
+                {state.auto_enabled ? (
+                  <ActionTooltip
+                    content="Pauses automatic GPU search and auto-redeploy retries. Keeps any active Colab GPU VM and running model alive."
+                    wrap
+                  >
+                    <Button
+                      variant="secondary"
+                      disabled={busyAction !== null}
+                      onClick={() => onToggleAuto(false)}
+                    >
+                      <Pause className="h-3.5 w-3.5" />
+                      Pause Provisioner
+                    </Button>
+                  </ActionTooltip>
+                ) : null}
+
+                {hasSession ? (
+                  state.remote.vllm_alive ||
+                  state.phase === "bootstrapping_vllm" ||
+                  state.phase === "loading_model" ||
+                  state.phase === "stopping_engine" ||
+                  busyAction === "deploy" ? (
+                    <ActionTooltip
+                      content={`Cancel active ${engineMeta.short} startup and stop the model process without releasing your Colab GPU VM`}
+                      wrap
+                    >
+                      <Button
+                        variant="outline"
+                        disabled={busyAction !== null || state.phase === "stopping_engine"}
+                        onClick={onStopModel}
+                      >
+                        {busyAction === "stop-engine" || state.phase === "stopping_engine" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Square className="h-3.5 w-3.5" />
+                        )}
+                        Stop Model
+                      </Button>
+                    </ActionTooltip>
+                  ) : !state.auto_enabled ? (
+                    <ActionTooltip
+                      content={
+                        !canLaunch
+                          ? launchBlockReason
+                          : `Start ${engineMeta.short} on your already-allocated Colab GPU VM using saved settings`
+                      }
+                      wrap
+                    >
+                      <Button
+                        disabled={busyAction !== null || !canLaunch}
+                        onClick={onRestartEngine}
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        Start {engineMeta.short}
+                      </Button>
+                    </ActionTooltip>
+                  ) : null
+                ) : !state.auto_enabled ? (
+                  <ActionTooltip
+                    content={
+                      !canLaunch
+                        ? launchBlockReason
+                        : `Request an eligible Google Colab GPU VM, start ${engineMeta.short}, and open the encrypted SSH tunnel`
+                    }
+                    wrap
+                  >
+                    <Button
+                      disabled={busyAction !== null || !canLaunch}
+                      onClick={() => onToggleAuto(true)}
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      Launch Runtime
+                    </Button>
+                  </ActionTooltip>
+                ) : null}
+              </>
             )}
 
             {hasSession ? (
               <Dialog open={stopOpen} onOpenChange={setStopOpen}>
-                <DialogTrigger asChild>
-                  <Button variant="destructive" disabled={busyAction !== null}>
-                    <Power className="h-3.5 w-3.5" />
-                    Stop Instance
-                  </Button>
-                </DialogTrigger>
+                <ActionTooltip
+                  content="Terminates the entire Google Colab GPU VM immediately and ends Compute Unit billing. Getting a new GPU slot later depends on availability."
+                  wrap
+                >
+                  <DialogTrigger asChild>
+                    <Button variant="destructive" disabled={busyAction !== null}>
+                      <Power className="h-3.5 w-3.5" />
+                      Stop Instance
+                    </Button>
+                  </DialogTrigger>
+                </ActionTooltip>
                 <DialogContent
                   title="Stop GPU instance and end billing?"
                   description="This releases your dedicated Colab GPU VM immediately. Re-provisioning a GPU slot later depends on Colab availability."
@@ -707,7 +832,7 @@ export function OverviewTab({
               </CardDescription>
             </div>
             {env.has_vllm_api_key ? (
-              <Badge variant="success">
+              <Badge variant="success" className="shrink-0 whitespace-nowrap">
                 <ShieldCheck className="h-3.5 w-3.5" />
                 Bearer Key Active
               </Badge>
@@ -720,14 +845,16 @@ export function OverviewTab({
                   <div className="text-[11px] font-medium text-muted-foreground">OpenAI Base URL</div>
                   <div className="mt-0.5 truncate font-mono text-xs text-foreground">{baseUrl}</div>
                 </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => copyValue("base-url", baseUrl, "Base URL")}
-                >
-                  {copiedKey === "base-url" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  Copy
-                </Button>
+                <ActionTooltip content="Copy OpenAI Base URL to clipboard">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => copyValue("base-url", baseUrl, "Base URL")}
+                  >
+                    {copiedKey === "base-url" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    Copy
+                  </Button>
+                </ActionTooltip>
               </div>
 
               <div className="rounded-lg border border-border bg-muted/40 p-3 flex items-center justify-between gap-3">
@@ -735,14 +862,16 @@ export function OverviewTab({
                   <div className="text-[11px] font-medium text-muted-foreground">Model Name</div>
                   <div className="mt-0.5 font-mono text-xs font-semibold text-foreground">{servedAlias}</div>
                 </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => copyValue("model-id", servedAlias, "Model Name")}
-                >
-                  {copiedKey === "model-id" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  Copy
-                </Button>
+                <ActionTooltip content="Copy client-facing model alias to clipboard">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => copyValue("model-id", servedAlias, "Model Name")}
+                  >
+                    {copiedKey === "model-id" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    Copy
+                  </Button>
+                </ActionTooltip>
               </div>
             </div>
 
@@ -796,13 +925,15 @@ export function OverviewTab({
 
               <TabsContent value="curl">
                 <div className="relative rounded-lg border border-border bg-zinc-950 p-3.5 font-mono text-[11px] text-zinc-200 overflow-x-auto">
-                  <button
-                    type="button"
-                    onClick={() => copyValue("curl", curlSnippet, "cURL command")}
-                    className="absolute right-2.5 top-2.5 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
-                  >
-                    {copiedKey === "curl" ? "Copied" : "Copy"}
-                  </button>
+                  <ActionTooltip content="Copy the cURL test command to your clipboard">
+                    <button
+                      type="button"
+                      onClick={() => copyValue("curl", curlSnippet, "cURL command")}
+                      className="absolute right-2.5 top-2.5 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                    >
+                      {copiedKey === "curl" ? "Copied" : "Copy"}
+                    </button>
+                  </ActionTooltip>
                   <pre className="leading-relaxed pr-14">{curlSnippet}</pre>
                 </div>
               </TabsContent>
@@ -831,18 +962,27 @@ export function OverviewTab({
                           <option value={256}>256 tok</option>
                           <option value={512}>512 tok</option>
                         </select>
-                        <Button
-                          type="submit"
-                          size="sm"
-                          disabled={!isReady || chatLoading || !chatPrompt.trim()}
+                        <ActionTooltip
+                          content={
+                            !isReady
+                              ? "Model server must be online before sending a test prompt"
+                              : "Send a test chat completion through the server-side proxy and measure decode speed"
+                          }
+                          wrap
                         >
-                          {chatLoading ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Send className="h-3.5 w-3.5" />
-                          )}
-                          Send
-                        </Button>
+                          <Button
+                            type="submit"
+                            size="sm"
+                            disabled={!isReady || chatLoading || !chatPrompt.trim()}
+                          >
+                            {chatLoading ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Send className="h-3.5 w-3.5" />
+                            )}
+                            Send
+                          </Button>
+                        </ActionTooltip>
                       </div>
                     </div>
                   </form>
@@ -904,10 +1044,12 @@ export function OverviewTab({
               <CardTitle>Activity Feed</CardTitle>
               <CardDescription>Live runtime and tunnel events</CardDescription>
             </div>
-            <Button size="sm" variant="ghost" onClick={onRefresh}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              Sync
-            </Button>
+            <ActionTooltip content="Force an immediate sync of Colab sessions, Compute Unit balance, and GPU status">
+              <Button size="sm" variant="ghost" onClick={onRefresh}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Sync
+              </Button>
+            </ActionTooltip>
           </CardHeader>
           <CardContent className="flex-1">
             {state.events.length === 0 ? (

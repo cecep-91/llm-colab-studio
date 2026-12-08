@@ -3,6 +3,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as LabelPrimitive from "@radix-ui/react-label";
 import * as SwitchPrimitive from "@radix-ui/react-switch";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
+import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 import { Slot } from "@radix-ui/react-slot";
 import { cva, type VariantProps } from "class-variance-authority";
 import { clsx, type ClassValue } from "clsx";
@@ -237,5 +238,48 @@ export function DialogContent({
         <div className="mt-4">{children}</div>
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>
+  );
+}
+
+export const TooltipProvider = TooltipPrimitive.Provider;
+
+export function ActionTooltip({
+  content,
+  children,
+  side = "top",
+  align = "center",
+  wrap = false,
+  className,
+}: {
+  content?: React.ReactNode;
+  children: React.ReactElement;
+  side?: "top" | "right" | "bottom" | "left";
+  align?: "start" | "center" | "end";
+  wrap?: boolean;
+  className?: string;
+}) {
+  if (!content) {
+    return children;
+  }
+  return (
+    <TooltipPrimitive.Root>
+      <TooltipPrimitive.Trigger asChild>
+        {wrap ? <span className="inline-flex">{children}</span> : children}
+      </TooltipPrimitive.Trigger>
+      <TooltipPrimitive.Portal>
+        <TooltipPrimitive.Content
+          side={side}
+          align={align}
+          sideOffset={6}
+          className={cn(
+            "z-[70] max-w-xs rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-normal leading-snug text-zinc-100 shadow-lg dark:border-zinc-300/40 dark:bg-zinc-100 dark:text-zinc-900 select-none pointer-events-none",
+            className
+          )}
+        >
+          {content}
+          <TooltipPrimitive.Arrow className="fill-zinc-900 dark:fill-zinc-100" />
+        </TooltipPrimitive.Content>
+      </TooltipPrimitive.Portal>
+    </TooltipPrimitive.Root>
   );
 }

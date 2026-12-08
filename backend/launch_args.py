@@ -142,8 +142,8 @@ VLLM_FLAG_SPECS: tuple[FlagSpec, ...] = (
     FlagSpec(
         "--kv-cache-dtype",
         "enum",
-        choices=("auto", "fp8", "fp8_e4m3", "fp8_e5m2"),
-        description="KV cache data type.",
+        choices=("auto", "fp8", "fp8_e4m3", "fp8_e5m2", "nvfp4"),
+        description="KV cache data type (nvfp4 for Qwen4 on Hopper/Blackwell).",
     ),
     FlagSpec(
         "--quantization",
@@ -184,14 +184,24 @@ VLLM_FLAG_SPECS: tuple[FlagSpec, ...] = (
     FlagSpec(
         "--tool-call-parser",
         "enum",
-        choices=("qwen3_coder", "hermes", "llama3_json", "mistral", "deepseek_v3", "pythonic"),
+        choices=("qwen4", "qwen3_coder", "hermes", "llama3_json", "mistral", "deepseek_v3", "pythonic"),
         description="Tool call output parser.",
     ),
     FlagSpec(
         "--reasoning-parser",
         "enum",
-        choices=("qwen3", "deepseek_r1", "granite"),
+        choices=("qwen4", "qwen3", "deepseek_r1", "granite"),
         description="Reasoning/thinking content parser.",
+    ),
+    FlagSpec(
+        "--trust-remote-code",
+        "bool",
+        description="Allow custom model/tokenizer code from HuggingFace (required by Qwen4).",
+    ),
+    FlagSpec(
+        "--disable-flashinfer-autotune",
+        "bool",
+        description="Skip FlashInfer kernel autotune at startup.",
     ),
     FlagSpec(
         "--tensor-parallel-size",
@@ -265,20 +275,35 @@ SGLANG_FLAG_SPECS: tuple[FlagSpec, ...] = (
     FlagSpec(
         "--attention-backend",
         "enum",
-        choices=("flashinfer", "fa3", "triton", "torch_native"),
-        description="SGLang attention kernel backend.",
+        choices=("flashinfer", "fa3", "triton", "torch_native", "qsa"),
+        description="SGLang attention kernel backend (omit for auto-selection).",
     ),
     FlagSpec(
         "--tool-call-parser",
         "enum",
-        choices=("qwen25", "qwen3_coder", "llama3", "mistral", "deepseekv3", "pythonic"),
+        choices=("auto", "qwen4", "qwen3_coder", "qwen25", "llama3", "mistral", "deepseekv3", "pythonic"),
         description="Tool call output parser.",
     ),
     FlagSpec(
         "--reasoning-parser",
         "enum",
-        choices=("qwen3", "deepseek-r1"),
+        choices=("auto", "qwen4", "qwen3", "qwen3-thinking", "deepseek-r1"),
         description="Reasoning/thinking content parser.",
+    ),
+    FlagSpec(
+        "--trust-remote-code",
+        "bool",
+        description="Allow custom model/tokenizer code from HuggingFace (required by Qwen4).",
+    ),
+    FlagSpec(
+        "--ple-offload-embedding",
+        "bool",
+        description="Offload Qwen4 PLE n-gram embedding table to host CPU RAM.",
+    ),
+    FlagSpec(
+        "--no-ple-offload-embedding",
+        "bool",
+        description="Keep Qwen4 PLE n-gram embedding table resident in GPU VRAM.",
     ),
     FlagSpec(
         "--chunked-prefill-size",
@@ -498,6 +523,25 @@ LLAMA_CPP_FLAG_SPECS: tuple[FlagSpec, ...] = (
         max_value=2.0,
         description="Default repetition penalty (0.8 to 2.0).",
     ),
+    FlagSpec(
+        "--cpu-moe",
+        "bool",
+        description="Keep all Mixture-of-Experts weights in host CPU RAM.",
+    ),
+    FlagSpec(
+        "--n-cpu-moe",
+        "int",
+        min_value=0,
+        max_value=256,
+        description="Number of MoE layers kept in host CPU RAM (0 to 256).",
+    ),
+    FlagSpec(
+        "--moe-cache-mib",
+        "int",
+        min_value=0,
+        max_value=65536,
+        description="GPU VRAM MiB reserved for hot MoE expert caching (0 to 65536).",
+    ),
 )
 
 _CONFLICTING_FLAG_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -505,7 +549,9 @@ _CONFLICTING_FLAG_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
         ("--enable-chunked-prefill", "--no-enable-chunked-prefill"),
         ("--enable-prefix-caching", "--no-enable-prefix-caching"),
     ),
-    "sglang": (),
+    "sglang": (
+        ("--ple-offload-embedding", "--no-ple-offload-embedding"),
+    ),
     "llama_cpp": (),
 }
 
