@@ -287,37 +287,41 @@ LOCKED_PRECISION = {
     "min_vram_gb": 75,
 }
 
-DEFAULT_MODEL = "Qwen/Qwen3-32B-FP8"
-DEFAULT_SERVED_NAME = "qwen3-32b"
+DEFAULT_MODEL = "cbert33/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-FP8-KV-Calibrated"
+DEFAULT_SERVED_NAME = "qwen3.8-27b"
 
-CURATED_MODELS: list[dict[str, str]] = [
+CURATED_MODELS: list[dict[str, Any]] = [
     {
-        "id": "Qwen/Qwen3-32B-FP8",
-        "name": "Qwen3 32B FP8",
+        "id": "cbert33/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-FP8-KV-Calibrated",
+        "name": "Cold-Fusion 27B Heretic",
         "badge": "Recommended",
-        "summary": "Flagship 32B dense model in native FP8 for coding, reasoning, and general tasks. Supports 4 concurrent 32K sessions on 80GB (6 on G4 96GB).",
-        "weights": "Native FP8 · 32 GiB",
+        "summary": "Balanced coding, deep reasoning, and security research. Calibrated FP8 KV enables 4 concurrent 262K sessions on 80GB (6 on G4 96GB).",
+        "weights": "Native FP8 · 34 GiB",
+        "gated": False,
     },
     {
-        "id": "Qwen/Qwen3-30B-A3B-FP8",
-        "name": "Qwen3 30B-A3B MoE",
+        "id": "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+        "name": "Qwen4 35B-A3B Heretic",
         "badge": "Fast MoE",
-        "summary": "Sparse Mixture-of-Experts model (3B active parameters per token) for high-throughput coding and multi-user serving.",
-        "weights": "Native FP8 · 30 GiB",
+        "summary": "Multi-trial Heretic v2.0 (Trial #100, KL=0.057) on Qwen4 35B MoE (3B active params) for high-throughput coding, math, and security analysis.",
+        "weights": "Native FP8 · 56 GiB",
+        "gated": False,
     },
     {
-        "id": "Qwen/Qwen3-14B-FP8",
-        "name": "Qwen3 14B FP8",
-        "badge": "Compact",
-        "summary": "Efficient 14B FP8 model that fits comfortably on L4 24GB GPUs as well as 80GB+ accelerators with high concurrency.",
-        "weights": "Native FP8 · 15 GiB",
+        "id": "NousResearch/Arete-27B",
+        "name": "Nous Arete 27B",
+        "badge": "Full SFT",
+        "summary": "1,202-step full supervised fine-tune by Nous Research removing false refusals while preserving coding and reasoning benchmarks.",
+        "weights": "BF16 -> FP8 · 34 GiB",
+        "gated": False,
     },
     {
-        "id": "Qwen/Qwen2.5-32B-Instruct-AWQ",
-        "name": "Qwen2.5 32B AWQ",
-        "badge": "4-bit AWQ",
-        "summary": "Pre-quantized 4-bit AWQ 32B instruct model with generous KV cache headroom for long-context workflows.",
-        "weights": "4-bit AWQ · 18 GiB",
+        "id": "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+        "name": "OrcaRouter 27B FP8",
+        "badge": "HF Token Required",
+        "summary": "Gated FP8 27B model for unrestricted coding and cybersecurity workflows. Accept the model page on HuggingFace and set HF_TOKEN in .env.",
+        "weights": "Native FP8 · 29 GiB",
+        "gated": True,
     },
 ]
 
@@ -1242,7 +1246,7 @@ class ColabEngineController:
             "gguf_file": "",
             "gguf_quant": "",
             "served_model_name": DEFAULT_SERVED_NAME,
-            "max_model_len": 32768,
+            "max_model_len": 262144,
             "auto_concurrency": True,
             "max_num_seqs": 4,
             "enable_ram_offload": False,

@@ -89,30 +89,32 @@ const CURATED_GGUF_EXAMPLES: Array<{
   name: string;
   badge: string;
   summary: string;
+  gated?: boolean;
 }> = [
   {
-    id: "unsloth/Qwen3-32B-GGUF",
-    name: "Qwen3 32B (GGUF)",
-    badge: "Multi-Quant",
-    summary: "Strong general reasoning & coding model; Q4_K_M fits L4 (24GB) or 80GB+ GPUs with large context.",
+    id: "DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF",
+    name: "Cold-Fusion 27B NEO-Coder",
+    badge: "Recommended",
+    summary: "Multi-step Cold-Fusion Heretic GGUF tuned for coding, reasoning, and agentic tool use (25 quants from Q4_K_M ~17 GiB to Q8_0).",
   },
   {
-    id: "unsloth/Qwen3-14B-GGUF",
-    name: "Qwen3 14B (GGUF)",
-    badge: "L4 / T4 Friendly",
-    summary: "Compact dense reasoning checkpoint; Q4_K_M / Q6_K runs comfortably on T4 (16GB) and L4 (24GB).",
+    id: "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+    name: "Qwen4 35B-A3B Heretic v2",
+    badge: "Fast MoE",
+    summary: "Multi-step Heretic v2 GGUF of Qwen4 35B MoE (3B active params) with Unsloth & GSQ-RCO quants and smooth GPU/RAM layer offload.",
   },
   {
-    id: "unsloth/Qwen2.5-Coder-32B-Instruct-GGUF",
-    name: "Qwen2.5 Coder 32B (GGUF)",
-    badge: "Coding",
-    summary: "Dedicated code-generation GGUF bundle with Q4_K_M through Q8_0 quantization choices.",
+    id: "bartowski/NousResearch_Arete-27B-GGUF",
+    name: "Nous Arete 27B (GGUF)",
+    badge: "Full SFT",
+    summary: "Imatrix GGUF conversion of Nous Research's 1,202-step full SFT for coding & security research (26 quants; Q4_K_M ~16 GiB fits L4 24GB).",
   },
   {
-    id: "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF",
-    name: "DeepSeek R1 Distill 32B (GGUF)",
-    badge: "Reasoning",
-    summary: "Distilled step-by-step reasoning checkpoint compatible with llama-server --reasoning-format deepseek.",
+    id: "orcarouter/Qwen3.8-27B-Uncensored-GGUF",
+    name: "OrcaRouter 27B (GGUF)",
+    badge: "HF Token Required",
+    summary: "Gated OrcaRouter 27B GGUF for unrestricted coding and cybersecurity workflows (16 quants, ~15.7 GiB at Q4_K_M). Accept HF model page & set HF_TOKEN.",
+    gated: true,
   },
 ];
 
@@ -287,7 +289,7 @@ function buildGeneratedCommand({
   ramOffloadFlag: string | null;
 }): string {
   const cleanModel = model.trim() || "org/repo";
-  const cleanAlias = servedName.trim() || "qwen3-32b";
+  const cleanAlias = servedName.trim() || "qwen3.8-27b";
   const mergedExtra = ramOffloadFlag
     ? mergeExtraFlagString(engine, extraArgs, ramOffloadFlag)
     : extraArgs.trim();
@@ -1035,7 +1037,7 @@ export function ModelScalingTab({
               </CardDescription>
             </div>
             <Badge variant="outline" className="font-mono">
-              {engineAliasFlag} {servedName || "qwen3-32b"}
+              {engineAliasFlag} {servedName || "qwen3.8-27b"}
             </Badge>
           </div>
         </CardHeader>
@@ -1087,7 +1089,7 @@ export function ModelScalingTab({
                   setServedName(e.target.value);
                   setCommandDirty(false);
                 }}
-                placeholder="qwen3-32b"
+                placeholder="qwen3.8-27b"
               />
             </div>
 
@@ -1284,9 +1286,9 @@ export function ModelScalingTab({
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <CardTitle>GGUF Quick Start &amp; Public Examples</CardTitle>
+                <CardTitle>Curated GGUF Models (Coding &amp; Security Research)</CardTitle>
                 <CardDescription>
-                  Click any GGUF repository below or paste any custom HuggingFace GGUF repo above to inspect quantizations and calculate exact VRAM &amp; layer offload.
+                  Multi-step Heretic &amp; full SFT GGUF repositories for llama.cpp — click any card or paste a custom HuggingFace GGUF repo above to inspect quants &amp; layer offload.
                 </CardDescription>
               </div>
               <Badge variant="default">llama-server · CUDA GGUF</Badge>
@@ -1315,12 +1317,27 @@ export function ModelScalingTab({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-semibold">{item.name}</span>
                     <div className="flex items-center gap-1.5">
-                      <Badge variant={active ? "success" : "outline"}>{item.badge}</Badge>
+                      <Badge variant={item.gated ? "warning" : active ? "success" : "outline"}>
+                        {item.badge}
+                      </Badge>
                       {active ? <Check className="h-4 w-4 text-emerald-500" /> : null}
                     </div>
                   </div>
                   <p className="mt-1.5 text-xs text-muted-foreground leading-relaxed">{item.summary}</p>
-                  <div className="mt-2.5 font-mono text-[11px] text-muted-foreground truncate">{item.id}</div>
+                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-muted-foreground truncate">{item.id}</span>
+                    {item.gated ? (
+                      <a
+                        href={`https://huggingface.co/${item.id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="shrink-0 text-[11px] font-medium text-amber-500 hover:underline"
+                      >
+                        Accept on HF
+                      </a>
+                    ) : null}
+                  </div>
                 </button>
               );
             })}
@@ -1331,9 +1348,9 @@ export function ModelScalingTab({
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <CardTitle>Curated Open-Weight Models</CardTitle>
+                <CardTitle>Curated Open-Weight Models (Coding &amp; Security Research)</CardTitle>
                 <CardDescription>
-                  Official open-weight models ready for{" "}
+                  Multi-step Heretic &amp; full SFT builds ready for{" "}
                   {engine === "sglang" ? "SGLang RadixAttention" : "vLLM"} — or enter any custom HuggingFace repository above.
                 </CardDescription>
               </div>
@@ -1370,12 +1387,27 @@ export function ModelScalingTab({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-semibold">{item.name}</span>
                     <div className="flex items-center gap-1.5">
-                      <Badge variant={active ? "success" : "outline"}>{item.badge}</Badge>
+                      <Badge variant={item.gated ? "warning" : active ? "success" : "outline"}>
+                        {item.badge}
+                      </Badge>
                       {active ? <Check className="h-4 w-4 text-emerald-500" /> : null}
                     </div>
                   </div>
                   <p className="mt-1.5 text-xs text-muted-foreground leading-relaxed">{item.summary}</p>
-                  <div className="mt-2.5 font-mono text-[11px] text-muted-foreground truncate">{item.id}</div>
+                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-muted-foreground truncate">{item.id}</span>
+                    {item.gated ? (
+                      <a
+                        href={`https://huggingface.co/${item.id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="shrink-0 text-[11px] font-medium text-amber-500 hover:underline"
+                      >
+                        Accept on HF
+                      </a>
+                    ) : null}
+                  </div>
                 </button>
               );
             })}

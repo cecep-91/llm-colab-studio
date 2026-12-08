@@ -122,7 +122,7 @@ export default function App() {
   }
 
   const isOnline = Boolean(snapshot.state.remote.vllm_ready);
-  const servedAlias = snapshot.config.served_model_name || "qwen3-32b";
+  const servedAlias = snapshot.config.served_model_name || "qwen3.8-27b";
 
   return (
     <div className="min-h-screen flex bg-background text-foreground">

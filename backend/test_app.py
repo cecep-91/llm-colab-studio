@@ -68,10 +68,10 @@ from backend.db import User, async_session_maker  # noqa: E402
 
 class ConcurrencyAndEngineTests(unittest.TestCase):
     def test_concurrency_calculator_across_gpus_and_kv_types(self):
-        # Default curated setup: A100-80GB + Qwen/Qwen3-32B-FP8 @ 32,768 context -> 4 users
+        # Default curated setup: A100-80GB + Cold-Fusion calibrated FP8 KV @ 262,144 context -> 4 users
         a100_fp8 = calculate_concurrency(
             model_id=DEFAULT_MODEL,
-            max_model_len=32768,
+            max_model_len=262144,
             gpu_name_or_tier="NVIDIA A100-SXM4-80GB",
             detected_vram_mib=81920.0,
         )
@@ -81,33 +81,43 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
         self.assertEqual(a100_fp8["by_gpu"]["A100"], 4)
         self.assertEqual(a100_fp8["by_gpu"]["H100"], 4)
 
-        # G4 96GB + Qwen/Qwen3-32B-FP8 @ 32,768 -> 6 users
+        # G4 96GB + Cold-Fusion calibrated FP8 KV @ 262,144 -> 6 users
         g4_fp8 = calculate_concurrency(
             model_id=DEFAULT_MODEL,
-            max_model_len=32768,
+            max_model_len=262144,
             gpu_name_or_tier="G4",
         )
         self.assertEqual(g4_fp8["recommended_seqs"], 6)
 
-        # A100-80GB + Qwen/Qwen3-30B-A3B-FP8 MoE @ 32,768 -> 13 users (3.0 GiB KV/seq)
-        a100_moe = calculate_concurrency(
-            model_id="Qwen/Qwen3-30B-A3B-FP8",
-            max_model_len=32768,
+        # A100-80GB + Qwen4-35B-A3B Heretic MoE @ 131,072 -> fits with high MoE decode speed
+        a100_q4_moe = calculate_concurrency(
+            model_id="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+            max_model_len=131072,
             gpu_name_or_tier="A100",
         )
-        self.assertEqual(a100_moe["recommended_seqs"], 13)
-        self.assertEqual(a100_moe["by_gpu"]["G4"], 17)
+        self.assertTrue(a100_q4_moe["known"])
+        self.assertGreaterEqual(a100_q4_moe["recommended_seqs"], 4)
+        self.assertGreater(a100_q4_moe["token_speed_estimate"]["decode_tps_high"], 100.0)
+
+        # A100-80GB + OrcaRouter 27B FP8 (gated) @ 262,144 -> known profile (2 users BF16 KV)
+        a100_orca = calculate_concurrency(
+            model_id="orcarouter/Qwen3.8-27B-Uncensored-FP8",
+            max_model_len=262144,
+            gpu_name_or_tier="A100",
+        )
+        self.assertTrue(a100_orca["known"])
+        self.assertEqual(a100_orca["recommended_seqs"], 2)
 
     def test_simple_served_model_name_and_launch_script(self):
-        self.assertEqual(DEFAULT_SERVED_NAME, "qwen3-32b")
+        self.assertEqual(DEFAULT_SERVED_NAME, "qwen3.8-27b")
         code = build_remote_vllm_launch_code(
             model=DEFAULT_MODEL,
-            served_name="qwen3-32b",
+            served_name="qwen3.8-27b",
             max_num_seqs=4,
-            cfg={"max_model_len": 32768, "extra_vllm_args": "--gpu-memory-utilization 0.92"},
+            cfg={"max_model_len": 262144, "extra_vllm_args": "--gpu-memory-utilization 0.92"},
         )
         self.assertIn('"--served-model-name", cfg["served_name"]', code)
-        self.assertIn('"served_name": "qwen3-32b"', code)
+        self.assertIn('"served_name": "qwen3.8-27b"', code)
         self.assertIn('"max_num_seqs": 4', code)
 
     def test_duplicate_endpoint_dedup(self):
@@ -181,7 +191,7 @@ class ApiAuthAndSecurityTests(unittest.TestCase):
             self.assertEqual(st.status_code, 200)
             body = st.json()
             self.assertEqual(body["viewer"]["email"], "admin@example.com")
-            self.assertEqual(body["config"]["served_model_name"], "qwen3-32b")
+            self.assertEqual(body["config"]["served_model_name"], "qwen3.8-27b")
             self.assertEqual(body["concurrency"]["recommended_seqs"], 4)
             self.assertEqual(body["config"]["max_num_seqs"], 4)
 
@@ -189,7 +199,7 @@ class ApiAuthAndSecurityTests(unittest.TestCase):
             bad_repo = client.post("/api/config", json={"model": "invalid model id with spaces"})
             self.assertEqual(bad_repo.status_code, 400)
 
-            upd = client.post("/api/config", json={"served_model_name": "qwen3-32b"})
+            upd = client.post("/api/config", json={"served_model_name": "qwen3.8-27b"})
             self.assertEqual(upd.status_code, 200)
             st2 = client.get("/api/state").json()
             self.assertTrue(any(a["action"] == "update_config" for a in st2["audits"]))

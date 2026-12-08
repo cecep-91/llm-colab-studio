@@ -260,7 +260,7 @@ export function OverviewTab({
     env.public_url ||
     state.tunnel.local_url ||
     "http://localhost:8000/v1";
-  const servedAlias = config.served_model_name || "qwen3-32b";
+  const servedAlias = config.served_model_name || "qwen3.8-27b";
   const liveLoadedAlias = state.remote.models?.[0] || servedAlias;
   const phaseMeta = humanPhase(state.phase, isReady, state.auto_enabled, engineMeta.short);
 

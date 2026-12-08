@@ -781,7 +781,7 @@ async def api_chat_test(
     ctrl = get_controller()
     with ctrl.lock:
         local_port = int(ctrl.config.get("local_port", 8000))
-        served_model = str(ctrl.config.get("served_model_name") or "qwen3-32b")
+        served_model = str(ctrl.config.get("served_model_name") or "qwen3.8-27b")
         vllm_api_key = str(ctrl.env_vars.get("VLLM_API_KEY") or "")
 
     headers = {"Content-Type": "application/json", "Accept": "application/json"}

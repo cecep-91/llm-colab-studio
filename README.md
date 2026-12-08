@@ -5,7 +5,7 @@
 <h1 align="center">LLM Colab Studio</h1>
 
 <p align="center">
-  Run dedicated open-weight LLMs (<strong>vLLM</strong>, <strong>SGLang</strong>, or <strong>llama.cpp GGUF</strong>) on your own Google Colab GPU with a clean OpenAI-compatible API (<code>qwen3-32b</code>) and a simple web dashboard.
+  Run dedicated open-weight LLMs (<strong>vLLM</strong>, <strong>SGLang</strong>, or <strong>llama.cpp GGUF</strong>) on your own Google Colab GPU with a clean OpenAI-compatible API (<code>qwen3.8-27b</code>) and a simple web dashboard.
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 ## What You Get
 
-- **One-Click Cloud GPU Serving:** Launch and manage open-weight models on Google Colab GPUs (`G4`, `H100`, `A100`, `L4`, or `T4`) and expose them locally or on your VPS under a clean model alias like `qwen3-32b`.
+- **One-Click Cloud GPU Serving:** Launch and manage open-weight models on Google Colab GPUs (`G4`, `H100`, `A100`, `L4`, or `T4`) and expose them locally or on your VPS under a clean model alias like `qwen3.8-27b`.
 - **Custom HuggingFace & GGUF Models:** Switch between vLLM, SGLang, or llama.cpp (GGUF), verify any HuggingFace model with automatic quantization detection and optional host RAM offload, and safely customize launch commands from the dashboard.
 - **Browser-Based Google Colab Sign-In:** Connect your Google Colab account directly inside the dashboard—no manual CLI setup needed.
 - **GPU Availability & Region View:** See your Colab account access, which GPUs are available, live Compute Unit usage, and your assigned datacenter region.
@@ -145,18 +145,18 @@ Once your runtime is serving, point any OpenAI-compatible app at your endpoint:
 | Field | Local Default | VPS Example |
 | :--- | :--- | :--- |
 | **Base URL** | `http://localhost:8000/v1` | `https://api.example.com/v1` |
-| **Model** | `qwen3-32b` | `qwen3-32b` |
+| **Model** | `qwen3.8-27b` | `qwen3.8-27b` |
 | **API Key** | Your `VLLM_API_KEY` (or `not-required` if unset) | Your `VLLM_API_KEY` |
 
 ### Roo Code / Cursor
 
 1. Choose **OpenAI Compatible** as your provider (or enable custom OpenAI Base URL in Cursor).
-2. Set **Base URL** to `http://localhost:8000/v1`, **Model** to `qwen3-32b`, and enter your API key.
+2. Set **Base URL** to `http://localhost:8000/v1`, **Model** to `qwen3.8-27b`, and enter your API key.
 
 ### Open WebUI / Continue
 
 1. Add an **OpenAI-Compatible API** connection.
-2. Set **Base URL** to `http://localhost:8000/v1`, enter your API key if set, and select **`qwen3-32b`**.
+2. Set **Base URL** to `http://localhost:8000/v1`, enter your API key if set, and select **`qwen3.8-27b`**.
 
 ### cURL
 
@@ -165,7 +165,7 @@ curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR_VLLM_API_KEY" \
   -d '{
-    "model": "qwen3-32b",
+    "model": "qwen3.8-27b",
     "messages": [{"role": "user", "content": "Hello!"}],
     "max_tokens": 128
   }'

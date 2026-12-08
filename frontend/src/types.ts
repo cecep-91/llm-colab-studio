@@ -8,6 +8,7 @@ export interface CuratedModel {
   badge: string;
   summary: string;
   weights: string;
+  gated?: boolean;
 }
 
 export interface GgufQuantOption {
