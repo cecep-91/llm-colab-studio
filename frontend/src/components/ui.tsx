@@ -249,6 +249,7 @@ export function ActionTooltip({
   side = "top",
   align = "center",
   wrap = false,
+  fullWidth = false,
   className,
 }: {
   content?: React.ReactNode;
@@ -256,6 +257,7 @@ export function ActionTooltip({
   side?: "top" | "right" | "bottom" | "left";
   align?: "start" | "center" | "end";
   wrap?: boolean;
+  fullWidth?: boolean;
   className?: string;
 }) {
   if (!content) {
@@ -264,7 +266,7 @@ export function ActionTooltip({
   return (
     <TooltipPrimitive.Root>
       <TooltipPrimitive.Trigger asChild>
-        {wrap ? <span className="inline-flex">{children}</span> : children}
+        {wrap ? <span className={fullWidth ? "flex w-full" : "inline-flex"}>{children}</span> : children}
       </TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content

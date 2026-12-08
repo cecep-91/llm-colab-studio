@@ -486,22 +486,10 @@ export function OverviewTab({
             <p className="text-xs text-muted-foreground">{phaseMeta.subtitle}</p>
           </div>
 
-          {/* State-exclusive controls with clear hover tooltips explaining each action */}
+          {/* State-exclusive runtime lifecycle controls (Copy Base URL lives in Client Integration below) */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {isReady ? (
               <>
-                <ActionTooltip content="Copy the OpenAI-compatible API Base URL for Roo Code, Cursor, Continue, or Open WebUI">
-                  <Button
-                    onClick={() => copyValue("hero-url", baseUrl, "OpenAI Base URL")}
-                  >
-                    {copiedKey === "hero-url" ? (
-                      <Check className="h-4 w-4" />
-                    ) : (
-                      <Copy className="h-4 w-4" />
-                    )}
-                    Copy Base URL
-                  </Button>
-                </ActionTooltip>
                 <ActionTooltip
                   content={
                     !canLaunch
@@ -801,13 +789,14 @@ export function OverviewTab({
                   {measuredTps.toFixed(1)} tok/s (Experimental)
                 </Badge>
               ) : estSpeed?.known && estSpeed.decode_tps_low != null && estSpeed.decode_tps_high != null && estSpeed.decode_tps_high > 0 ? (
-                <Badge
-                  variant={estSpeed.bottleneck === "ram_offload_pcie" ? "warning" : "outline"}
-                  className="font-mono text-[10px]"
-                  title={estSpeed.note}
-                >
-                  ~{Math.round(estSpeed.decode_tps_low)}–{Math.round(estSpeed.decode_tps_high)} tok/s (Exp.)
-                </Badge>
+                <ActionTooltip content={estSpeed.note}>
+                  <Badge
+                    variant={estSpeed.bottleneck === "ram_offload_pcie" ? "warning" : "outline"}
+                    className="font-mono text-[10px]"
+                  >
+                    ~{Math.round(estSpeed.decode_tps_low)}–{Math.round(estSpeed.decode_tps_high)} tok/s (Exp.)
+                  </Badge>
+                </ActionTooltip>
               ) : null}
             </div>
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
@@ -875,50 +864,37 @@ export function OverviewTab({
               </div>
             </div>
 
-            <Tabs defaultValue="coding">
+            <Tabs defaultValue="setup">
               <TabsList className="flex-wrap h-auto">
-                <TabsTrigger value="coding">Roo Code / Cursor</TabsTrigger>
-                <TabsTrigger value="openwebui">Open WebUI / Continue</TabsTrigger>
+                <TabsTrigger value="setup">Setup Guide</TabsTrigger>
                 <TabsTrigger value="curl">cURL</TabsTrigger>
-                <TabsTrigger
-                  value="quicktest"
-                  disabled={!isReady}
-                  title={!isReady ? "Runtime must be online to run Quick Test" : undefined}
+                <ActionTooltip
+                  content={
+                    !isReady
+                      ? "Model server must be online before running Quick Test"
+                      : "Send a live test prompt directly from this dashboard"
+                  }
+                  wrap
                 >
-                  Quick Test
-                </TabsTrigger>
+                  <TabsTrigger value="quicktest" disabled={!isReady}>
+                    Quick Test
+                  </TabsTrigger>
+                </ActionTooltip>
               </TabsList>
 
-              <TabsContent value="coding">
+              <TabsContent value="setup">
                 <div className="rounded-lg border border-border bg-muted/30 p-3.5 text-xs space-y-2 text-muted-foreground leading-relaxed">
                   <div>
-                    <strong className="text-foreground">1. Provider:</strong> OpenAI Compatible
+                    <strong className="text-foreground">1. Provider:</strong> OpenAI-Compatible API (Roo Code, Cursor, Continue, Open WebUI, or any OpenAI SDK)
                   </div>
                   <div>
-                    <strong className="text-foreground">2. Base URL &amp; Model:</strong> Paste Base URL above and set Model ID to{" "}
+                    <strong className="text-foreground">2. Endpoint &amp; Model:</strong> Paste the Base URL above and set Model ID to{" "}
                     <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{servedAlias}</code>.
                   </div>
                   <div>
-                    <strong className="text-foreground">3. Recommended Settings:</strong> Enable{" "}
-                    <span className="text-foreground font-medium">Streaming</span> and configure your API key if{" "}
-                    <code className="font-mono text-foreground">VLLM_API_KEY</code> is set.
-                  </div>
-                </div>
-              </TabsContent>
-
-              <TabsContent value="openwebui">
-                <div className="rounded-lg border border-border bg-muted/30 p-3.5 text-xs space-y-2 text-muted-foreground leading-relaxed">
-                  <div>
-                    <strong className="text-foreground">1. Connection Type:</strong> OpenAI-Compatible API
-                  </div>
-                  <div>
-                    <strong className="text-foreground">2. Base URL &amp; Model:</strong> Enter the Base URL above and select{" "}
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{servedAlias}</code>.
-                  </div>
-                  <div>
-                    <strong className="text-foreground">3. Context &amp; Concurrency:</strong> Supports up to{" "}
-                    <code className="font-mono text-foreground">{config.max_model_len.toLocaleString()}</code> tokens across{" "}
-                    <strong className="text-foreground">{config.max_num_seqs}</strong> concurrent sessions.
+                    <strong className="text-foreground">3. Auth &amp; Capacity:</strong> Enable{" "}
+                    <span className="text-foreground font-medium">Streaming</span>, pass{" "}
+                    <code className="font-mono text-foreground">VLLM_API_KEY</code> if set ({config.max_model_len.toLocaleString()} ctx · {config.max_num_seqs} concurrent sessions).
                   </div>
                 </div>
               </TabsContent>

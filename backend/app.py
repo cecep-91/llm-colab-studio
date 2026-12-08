@@ -752,17 +752,6 @@ async def api_stop_engine(user: User = Depends(current_active_user)):
     return await asyncio.to_thread(ctrl.stop_remote_engine)
 
 
-@app.post("/api/tunnel")
-async def api_tunnel(payload: TogglePayload, user: User = Depends(current_active_user)):
-    ctrl = get_controller()
-    if payload.enabled:
-        threading.Thread(target=ctrl.start_tunnel, daemon=True).start()
-    else:
-        ctrl.stop_tunnel()
-    await _audit(user.email, "toggle_tunnel", str(payload.enabled))
-    return {"ok": True}
-
-
 @app.post("/api/stop-session")
 async def api_stop_session(payload: StopPayload, user: User = Depends(current_active_user)):
     ctrl = get_controller()

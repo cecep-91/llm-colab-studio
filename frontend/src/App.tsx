@@ -222,15 +222,17 @@ export default function App() {
         {/* Top Bar */}
         <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-background/90 backdrop-blur-xs px-4 sm:px-6">
           <div className="flex items-center gap-3">
-            <Button
-              size="icon"
-              variant="ghost"
-              className="md:hidden h-8 w-8"
-              aria-label="Toggle navigation"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-            >
-              {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
-            </Button>
+            <ActionTooltip content={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="md:hidden h-8 w-8"
+                aria-label="Toggle navigation"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+              >
+                {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+              </Button>
+            </ActionTooltip>
             <h1 className="text-sm font-semibold">
               {NAV_ITEMS.find((n) => n.key === activeNav)?.label}
             </h1>

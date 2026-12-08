@@ -749,39 +749,51 @@ export function ColabSecurityTab({
                               </div>
 
                               <div className="space-y-2">
-                                <Button
-                                  type="button"
-                                  className="w-full"
-                                  disabled={disconnecting}
-                                  onClick={() => void submitDisconnect({ stop_runtimes_first: true }, "stop")}
+                                <ActionTooltip
+                                  content="Stops all active Colab GPU VMs to end billing first, then clears stored OAuth credentials"
+                                  wrap
+                                  fullWidth
                                 >
-                                  {disconnectMode === "stop" ? (
-                                    <Loader2 className="h-4 w-4 animate-spin" />
-                                  ) : (
-                                    <Power className="h-4 w-4" />
-                                  )}
-                                  Stop Active GPU(s) &amp; Disconnect
-                                </Button>
+                                  <Button
+                                    type="button"
+                                    className="w-full"
+                                    disabled={disconnecting}
+                                    onClick={() => void submitDisconnect({ stop_runtimes_first: true }, "stop")}
+                                  >
+                                    {disconnectMode === "stop" ? (
+                                      <Loader2 className="h-4 w-4 animate-spin" />
+                                    ) : (
+                                      <Power className="h-4 w-4" />
+                                    )}
+                                    Stop Active GPU(s) &amp; Disconnect
+                                  </Button>
+                                </ActionTooltip>
                                 <p className="text-[11px] text-muted-foreground px-0.5">
                                   Recommended: pauses auto-provisioning, stops the SSH tunnel, terminates active Colab
                                   VM(s), verifies billing stopped, and then clears credentials.
                                 </p>
 
-                                <Button
-                                  type="button"
-                                  variant="destructive"
-                                  className="w-full"
-                                  disabled={disconnecting}
-                                  onClick={() => {
-                                    setDisconnectError(null);
-                                    setForceAcknowledged(false);
-                                    setConfirmPhrase("");
-                                    setDisconnectStep("final_gate");
-                                  }}
+                                <ActionTooltip
+                                  content="Proceed to final confirmation to clear credentials while leaving active GPU VMs billing"
+                                  wrap
+                                  fullWidth
                                 >
-                                  <Unlink className="h-3.5 w-3.5" />
-                                  Leave GPU Running &amp; Force Disconnect
-                                </Button>
+                                  <Button
+                                    type="button"
+                                    variant="destructive"
+                                    className="w-full"
+                                    disabled={disconnecting}
+                                    onClick={() => {
+                                      setDisconnectError(null);
+                                      setForceAcknowledged(false);
+                                      setConfirmPhrase("");
+                                      setDisconnectStep("final_gate");
+                                    }}
+                                  >
+                                    <Unlink className="h-3.5 w-3.5" />
+                                    Leave GPU Running &amp; Force Disconnect
+                                  </Button>
+                                </ActionTooltip>
                               </div>
                             </div>
 
@@ -878,14 +890,23 @@ export function ColabSecurityTab({
                                     Cancel
                                   </Button>
                                 </DialogClose>
-                                <Button type="submit" variant="destructive" disabled={!canForceDisconnect}>
-                                  {disconnectMode === "force" ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Unlink className="h-3.5 w-3.5" />
-                                  )}
-                                  Force Disconnect
-                                </Button>
+                                <ActionTooltip
+                                  content={
+                                    canForceDisconnect
+                                      ? "Remove OAuth credentials immediately while leaving active GPU VMs running"
+                                      : "Check the acknowledgement box and type DISCONNECT above to unlock"
+                                  }
+                                  wrap
+                                >
+                                  <Button type="submit" variant="destructive" disabled={!canForceDisconnect}>
+                                    {disconnectMode === "force" ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Unlink className="h-3.5 w-3.5" />
+                                    )}
+                                    Force Disconnect
+                                  </Button>
+                                </ActionTooltip>
                               </div>
                             </div>
                           </form>

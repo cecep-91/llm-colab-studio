@@ -1300,11 +1300,7 @@ export function ModelScalingTab({
                 </Badge>
                 <span className="font-mono text-muted-foreground truncate">{ggufFile}</span>
               </div>
-              <ActionTooltip content="Re-fetch available GGUF quantization files and sizes from HuggingFace">
-                <Button type="button" size="sm" variant="ghost" onClick={() => void handleVerifyModel()}>
-                  Refresh Quants
-                </Button>
-              </ActionTooltip>
+              <span className="text-[11px] text-muted-foreground">Use Verify Model above to inspect other quants</span>
             </div>
           ) : null}
         </CardContent>
@@ -1480,27 +1476,28 @@ export function ModelScalingTab({
             <div className="flex flex-wrap items-center gap-2">
               {/* Experimental Token Speed Estimate Pill (hidden when unknown) */}
               {tokenSpeed?.known && tokenSpeed.decode_tps_low != null && tokenSpeed.decode_tps_high != null ? (
-                <Badge
-                  variant={
-                    tokenSpeed.decode_tps_high <= 0
-                      ? "danger"
-                      : tokenSpeed.bottleneck === "ram_offload_pcie"
-                      ? "warning"
-                      : "default"
-                  }
-                  className="text-xs px-2.5 py-1 font-mono"
-                  title={tokenSpeed.note}
-                >
-                  <Gauge className="h-3.5 w-3.5" />
-                  Est. Speed (Experimental):{" "}
-                  {tokenSpeed.decode_tps_high <= 0
-                    ? "Exceeds VRAM"
-                    : `${formatTpsRange(tokenSpeed.decode_tps_low, tokenSpeed.decode_tps_high)} · ${
-                        tokenSpeed.bottleneck === "ram_offload_pcie"
-                          ? "RAM offload bottleneck"
-                          : "HBM bandwidth"
-                      }`}
-                </Badge>
+                <ActionTooltip content={tokenSpeed.note}>
+                  <Badge
+                    variant={
+                      tokenSpeed.decode_tps_high <= 0
+                        ? "danger"
+                        : tokenSpeed.bottleneck === "ram_offload_pcie"
+                        ? "warning"
+                        : "default"
+                    }
+                    className="text-xs px-2.5 py-1 font-mono"
+                  >
+                    <Gauge className="h-3.5 w-3.5" />
+                    Est. Speed (Experimental):{" "}
+                    {tokenSpeed.decode_tps_high <= 0
+                      ? "Exceeds VRAM"
+                      : `${formatTpsRange(tokenSpeed.decode_tps_low, tokenSpeed.decode_tps_high)} · ${
+                          tokenSpeed.bottleneck === "ram_offload_pcie"
+                            ? "RAM offload bottleneck"
+                            : "HBM bandwidth"
+                        }`}
+                  </Badge>
+                </ActionTooltip>
               ) : null}
 
               {isPreviewKnown && preview.recommended_seqs != null ? (
@@ -1551,34 +1548,12 @@ export function ModelScalingTab({
 
           {/* CRITICAL: Completely hide stacked VRAM bar when preview.known === false */}
           {!isPreviewKnown ? (
-            <div className="rounded-xl border border-dashed border-border bg-muted/25 p-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="space-y-1">
-                <div className="text-xs font-semibold text-foreground">VRAM Breakdown Unavailable</div>
-                <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
-                  {preview.unknown_reason ||
-                    "Verify this custom model on HuggingFace to compute its VRAM & KV cache budget (weights or architecture unknown)."}
-                </p>
-              </div>
-              <ActionTooltip
-                content="Fetch config.json and weight file sizes from HuggingFace to compute exact VRAM, RAM offload, and concurrency"
-                wrap
-              >
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  disabled={inspecting || !model.trim()}
-                  onClick={() => void handleVerifyModel()}
-                  className="shrink-0"
-                >
-                  {inspecting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Search className="h-3.5 w-3.5" />
-                  )}
-                  Verify Model on HuggingFace
-                </Button>
-              </ActionTooltip>
+            <div className="rounded-xl border border-dashed border-border bg-muted/25 p-5 space-y-1">
+              <div className="text-xs font-semibold text-foreground">VRAM Breakdown Unavailable</div>
+              <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
+                {preview.unknown_reason ||
+                  "Click Verify Model next to the repository field above to compute exact VRAM, KV cache, and concurrency."}
+              </p>
             </div>
           ) : (
             <div className="rounded-xl border border-border bg-muted/25 p-4 space-y-3">
@@ -1733,14 +1708,23 @@ export function ModelScalingTab({
               ) : null}
             </div>
             <div className="shrink-0">
-              <Switch
-                checked={ramOffload?.supported === true ? enableRamOffload : false}
-                disabled={ramOffload?.supported !== true}
-                onCheckedChange={(checked) => {
-                  setEnableRamOffload(checked);
-                  setCommandDirty(false);
-                }}
-              />
+              <ActionTooltip
+                content={
+                  ramOffload?.supported === true
+                    ? "Enable dynamic host RAM offload calculation for this engine and model"
+                    : ramOffload?.reason || "Verify model first to check whether host RAM offload is supported"
+                }
+                wrap
+              >
+                <Switch
+                  checked={ramOffload?.supported === true ? enableRamOffload : false}
+                  disabled={ramOffload?.supported !== true}
+                  onCheckedChange={(checked) => {
+                    setEnableRamOffload(checked);
+                    setCommandDirty(false);
+                  }}
+                />
+              </ActionTooltip>
             </div>
           </div>
 
@@ -1857,37 +1841,42 @@ export function ModelScalingTab({
                           : "border-border bg-muted/30 text-muted-foreground"
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => toggleGpuInChain(tier)}
-                        className="inline-flex items-center gap-1.5 px-1 font-mono font-medium cursor-pointer"
-                        title={active ? `Remove ${tier} from chain` : `Add ${tier} to chain`}
-                      >
-                        {active ? (
-                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400">{idx + 1}.</span>
-                        ) : null}
-                        {tier}
-                      </button>
+                      <ActionTooltip content={active ? `Remove ${tier} from GPU fallback chain` : `Add ${tier} to GPU fallback chain`}>
+                        <button
+                          type="button"
+                          onClick={() => toggleGpuInChain(tier)}
+                          className="inline-flex items-center gap-1.5 px-1 font-mono font-medium cursor-pointer"
+                        >
+                          {active ? (
+                            <span className="text-[10px] text-emerald-600 dark:text-emerald-400">{idx + 1}.</span>
+                          ) : null}
+                          {tier}
+                        </button>
+                      </ActionTooltip>
                       {active && gpuChain.length > 1 ? (
                         <div className="flex items-center border-l border-border/70 pl-1">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => moveGpuInChain(tier, -1)}
-                            aria-label={`Move ${tier} earlier`}
-                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowLeft className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === gpuChain.length - 1}
-                            onClick={() => moveGpuInChain(tier, 1)}
-                            aria-label={`Move ${tier} later`}
-                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowRight className="h-3 w-3" />
-                          </button>
+                          <ActionTooltip content={`Try ${tier} earlier in fallback order`} wrap>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveGpuInChain(tier, -1)}
+                              aria-label={`Move ${tier} earlier`}
+                              className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowLeft className="h-3 w-3" />
+                            </button>
+                          </ActionTooltip>
+                          <ActionTooltip content={`Try ${tier} later in fallback order`} wrap>
+                            <button
+                              type="button"
+                              disabled={idx === gpuChain.length - 1}
+                              onClick={() => moveGpuInChain(tier, 1)}
+                              aria-label={`Move ${tier} later`}
+                              className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowRight className="h-3 w-3" />
+                            </button>
+                          </ActionTooltip>
                         </div>
                       ) : null}
                     </div>
@@ -2451,21 +2440,23 @@ export function ModelScalingTab({
 
               {/* Collapsible Allowed Flags Reference Pill Table */}
               <div className="rounded-xl border border-border bg-muted/20">
-                <button
-                  type="button"
-                  onClick={() => setFlagsRefOpen((v) => !v)}
-                  className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-foreground hover:bg-muted/35 transition-colors cursor-pointer rounded-xl"
-                >
-                  <span>
-                    Allowed Flags Reference ({engineDisplayShort}
-                    {engineSchema ? ` · ${engineSchema.flags.length} flags` : ""})
-                  </span>
-                  {flagsRefOpen ? (
-                    <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                  )}
-                </button>
+                <ActionTooltip content="Show or hide the full list of allowlisted flags, value bounds, and blocked operators">
+                  <button
+                    type="button"
+                    onClick={() => setFlagsRefOpen((v) => !v)}
+                    className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-foreground hover:bg-muted/35 transition-colors cursor-pointer rounded-xl"
+                  >
+                    <span>
+                      Allowed Flags Reference ({engineDisplayShort}
+                      {engineSchema ? ` · ${engineSchema.flags.length} flags` : ""})
+                    </span>
+                    {flagsRefOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                    )}
+                  </button>
+                </ActionTooltip>
 
                 {flagsRefOpen ? (
                   <div className="border-t border-border p-3.5 space-y-3">
@@ -2561,13 +2552,13 @@ export function ModelScalingTab({
                 <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">{launchBlockReason}</div>
               ) : null}
             </div>
-            <div title={!canLaunch ? launchBlockReason : undefined}>
+            <ActionTooltip content={!canLaunch ? launchBlockReason : "Automatically resume GPU provisioning when the dashboard container starts"} wrap>
               <Switch
                 checked={canLaunch ? autostart : false}
                 disabled={!canLaunch}
                 onCheckedChange={setAutostart}
               />
-            </div>
+            </ActionTooltip>
           </div>
 
           <div className="flex items-center justify-between border-t border-border pt-4">
@@ -2678,11 +2669,15 @@ export function ModelScalingTab({
           </span>
         ) : null}
         <ActionTooltip
-          content="Save engine, model, scaling, and cost guard settings to PostgreSQL without restarting the active model server"
+          content={
+            hasLiveSession
+              ? "Save settings to PostgreSQL without restarting the active model server"
+              : "Save engine, model, scaling, and cost guard settings to PostgreSQL"
+          }
           wrap
         >
           <Button
-            variant="secondary"
+            variant={hasLiveSession ? "secondary" : "default"}
             disabled={saving || commandStatus === "invalid"}
             onClick={() => void handleSave(false)}
           >
@@ -2690,26 +2685,26 @@ export function ModelScalingTab({
             Save Configuration
           </Button>
         </ActionTooltip>
-        <ActionTooltip
-          content={
-            commandStatus === "invalid"
-              ? "Fix or reset the invalid launch command first."
-              : !canLaunch
-              ? launchBlockReason
-              : !hasLiveSession
-              ? "Launch an active GPU runtime first before applying changes live."
-              : `Save settings and immediately restart ${engineDisplayShort} on your active Colab GPU VM (keeps the GPU VM allocated)`
-          }
-          wrap
-        >
-          <Button
-            disabled={saving || !canApplyLive || commandStatus === "invalid"}
-            onClick={() => void handleSave(true)}
+        {hasLiveSession ? (
+          <ActionTooltip
+            content={
+              commandStatus === "invalid"
+                ? "Fix or reset the invalid launch command first."
+                : !canLaunch
+                ? launchBlockReason
+                : `Save settings and immediately restart ${engineDisplayShort} on your active Colab GPU VM (keeps the GPU VM allocated)`
+            }
+            wrap
           >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Save &amp; Apply to Live {engineDisplayShort}
-          </Button>
-        </ActionTooltip>
+            <Button
+              disabled={saving || !canApplyLive || commandStatus === "invalid"}
+              onClick={() => void handleSave(true)}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Save &amp; Apply to Live {engineDisplayShort}
+            </Button>
+          </ActionTooltip>
+        ) : null}
       </div>
     </div>
   );
