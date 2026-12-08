@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime state & Python virtual environments
+.state/
+.venv/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Python caches & bytecode
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.log
+*.bak

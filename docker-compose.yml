@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - db-net
+
+  colab-dashboard:
+    build: .
+    container_name: ${CONTAINER_NAME:-colab-dashboard}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      APP_ENV: production
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TUNNEL_BIND_HOSTS: 0.0.0.0
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8787,http://127.0.0.1:8787}
+      PUBLIC_PROXY_URL: ${PUBLIC_PROXY_URL:-http://localhost:8000/v1}
+    ports:
+      # Localhost-only bindings keep the dashboard and OpenAI tunnel private on Wi-Fi/LAN
+      - "127.0.0.1:${DASHBOARD_PORT:-8787}:8787"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - colab_config:/home/appuser/.config/colab-cli
+      - colab_keyring:/home/appuser/.local/share/python_keyring
+      - dashboard_state:/app/.state
+    networks:
+      - db-net
+      - app-net
+
+volumes:
+  pgdata:
+  colab_config:
+  colab_keyring:
+  dashboard_state:
+
+networks:
+  db-net:
+    internal: true
+  app-net:
+    driver: bridge

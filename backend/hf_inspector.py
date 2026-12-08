@@ -1,0 +1,918 @@
+"""HuggingFace Hub model inspector for bit-width, multi-quant GGUF, and KV/MoE architecture.
+
+Security guarantees:
+- Strict ``org/repo`` regex validation before any network call (zero SSRF).
+- Hardcoded ``https://huggingface.co`` origin with ``follow_redirects=False``.
+- Strict timeout and bounded HTTP response byte limits.
+- Never echoes ``hf_token`` into return payloads, warnings, or errors.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import httpx
+
+from backend.launch_args import validate_gguf_file, validate_model_id
+
+HF_BASE_URL = "https://huggingface.co"
+MAX_API_RESPONSE_BYTES = 5 * 1024 * 1024     # 5 MiB cap for /api/models/{id}?blobs=true
+MAX_CONFIG_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB cap for config.json
+MAX_GGUF_QUANTS = 64
+
+_SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+
+# Ordered from most specific to least specific so UD-Q4_K_XL matches before Q4_K, etc.
+_GGUF_QUANT_SPECS: tuple[tuple[str, float], ...] = (
+    ("UD-IQ1_S", 1.60),
+    ("UD-IQ1_M", 1.80),
+    ("UD-IQ2_XXS", 2.10),
+    ("UD-IQ2_XS", 2.40),
+    ("UD-IQ2_S", 2.60),
+    ("UD-IQ2_M", 2.80),
+    ("UD-Q2_K_XL", 2.95),
+    ("UD-IQ3_XXS", 3.15),
+    ("UD-Q3_K_XL", 3.75),
+    ("UD-Q4_K_XL", 4.75),
+    ("UD-Q5_K_XL", 5.80),
+    ("UD-Q6_K_XL", 6.80),
+    ("UD-Q8_K_XL", 8.50),
+    ("IQ1_S", 1.56),
+    ("IQ1_M", 1.75),
+    ("IQ2_XXS", 2.06),
+    ("IQ2_XS", 2.31),
+    ("IQ2_S", 2.50),
+    ("IQ2_M", 2.70),
+    ("IQ3_XXS", 3.06),
+    ("IQ3_XS", 3.30),
+    ("IQ3_S", 3.44),
+    ("IQ3_M", 3.66),
+    ("IQ4_XS", 4.25),
+    ("IQ4_NL", 4.50),
+    ("Q2_K_XL", 2.95),
+    ("Q2_K_L", 2.80),
+    ("Q2_K_S", 2.50),
+    ("Q2_K", 2.63),
+    ("Q3_K_XL", 3.90),
+    ("Q3_K_L", 3.75),
+    ("Q3_K_M", 3.44),
+    ("Q3_K_S", 3.13),
+    ("Q3_K", 3.40),
+    ("Q4_K_XL", 4.90),
+    ("Q4_K_L", 4.85),
+    ("Q4_K_M", 4.85),
+    ("Q4_K_S", 4.58),
+    ("Q4_K", 4.70),
+    ("Q4_1", 5.00),
+    ("Q4_0", 4.50),
+    ("Q5_K_XL", 5.80),
+    ("Q5_K_L", 5.75),
+    ("Q5_K_M", 5.69),
+    ("Q5_K_S", 5.54),
+    ("Q5_K", 5.60),
+    ("Q5_1", 6.00),
+    ("Q5_0", 5.50),
+    ("Q6_K_XL", 6.80),
+    ("Q6_K_L", 6.65),
+    ("Q6_K", 6.56),
+    ("Q8_K_XL", 8.50),
+    ("Q8_0", 8.50),
+    ("MXFP4_MOE", 4.25),
+    ("MXFP4", 4.25),
+    ("TQ1_0", 1.69),
+    ("TQ2_0", 2.06),
+    ("BF16", 16.0),
+    ("FP16", 16.0),
+    ("F16", 16.0),
+    ("FP32", 32.0),
+    ("F32", 32.0),
+)
+
+_GGUF_QUANT_PATTERNS: tuple[tuple[re.Pattern[str], str, float], ...] = tuple(
+    (re.compile(rf"(?:^|[^A-Za-z0-9]){re.escape(tag)}(?:$|[^A-Za-z0-9])", re.IGNORECASE), tag, bpw)
+    for tag, bpw in _GGUF_QUANT_SPECS
+)
+
+_PREFERRED_GGUF_ORDER: tuple[str, ...] = (
+    "Q4_K_M",
+    "UD-Q4_K_XL",
+    "Q4_K_S",
+    "Q5_K_M",
+    "Q6_K",
+    "Q8_0",
+    "IQ4_XS",
+    "IQ4_NL",
+    "Q4_0",
+)
+
+_SAFETENSORS_DTYPE_BYTES: dict[str, float] = {
+    "F64": 8.0,
+    "I64": 8.0,
+    "F32": 4.0,
+    "I32": 4.0,
+    "U32": 4.0,
+    "BF16": 2.0,
+    "F16": 2.0,
+    "I16": 2.0,
+    "U16": 2.0,
+    "F8_E4M3": 1.0,
+    "F8_E5M2": 1.0,
+    "I8": 1.0,
+    "U8": 1.0,
+    "F4": 0.5,
+    "I4": 0.5,
+    "U4": 0.5,
+}
+
+
+def _extract_gguf_quant(filename: str) -> tuple[str, float | None]:
+    for pat, tag, bpw in _GGUF_QUANT_PATTERNS:
+        if pat.search(filename):
+            return tag, bpw
+    return "GGUF", None
+
+
+def _safe_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        iv = int(val)
+        return iv if iv > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        fv = float(val)
+        return fv if fv > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_bounded_json(resp: Any, max_bytes: int) -> dict[str, Any] | None:
+    headers = getattr(resp, "headers", None) or {}
+    cl_raw = headers.get("content-length") if hasattr(headers, "get") else None
+    if cl_raw is not None:
+        try:
+            if int(cl_raw) > max_bytes:
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    content = getattr(resp, "content", None)
+    if isinstance(content, (bytes, bytearray)) and len(content) > max_bytes:
+        return None
+
+    try:
+        data = resp.json()
+    except Exception:
+        if isinstance(content, (bytes, bytearray)):
+            try:
+                data = json.loads(content.decode("utf-8", errors="replace"))
+            except Exception:
+                return None
+        else:
+            return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_sibling_size(sibling: dict[str, Any]) -> int:
+    sz = sibling.get("size")
+    if isinstance(sz, int) and sz > 0:
+        return sz
+    lfs = sibling.get("lfs")
+    if isinstance(lfs, dict):
+        lfs_sz = lfs.get("size")
+        if isinstance(lfs_sz, int) and lfs_sz > 0:
+            return lfs_sz
+    return 0
+
+
+def _collect_gguf_quants(siblings: list[Any]) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Scan repo siblings for GGUF weight files, grouping split shards cleanly.
+
+    Returns ``(gguf_quants, mmproj_files, warnings)``.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    mmproj_files: list[str] = []
+    warnings: list[str] = []
+
+    for item in siblings:
+        if not isinstance(item, dict):
+            continue
+        rfilename = str(item.get("rfilename") or "").strip()
+        if not rfilename.lower().endswith(".gguf"):
+            continue
+        basename = rfilename.rsplit("/", 1)[-1]
+        if "mmproj" in basename.lower():
+            mmproj_files.append(rfilename)
+            continue
+        try:
+            safe_name = validate_gguf_file(rfilename)
+        except ValueError:
+            continue
+
+        size_bytes = _extract_sibling_size(item)
+        m = _SHARD_RE.match(safe_name)
+        if m:
+            group_key = m.group("base").lower()
+            shard_idx = int(m.group("idx"))
+            declared_total = int(m.group("total"))
+        else:
+            group_key = safe_name[:-5].lower()
+            shard_idx = 1
+            declared_total = 1
+
+        entry = groups.get(group_key)
+        if entry is None:
+            tag, bpw = _extract_gguf_quant(safe_name)
+            entry = {
+                "quant": tag,
+                "bits_per_weight": bpw,
+                "shards": [],
+                "size_bytes": 0,
+                "declared_total": declared_total,
+            }
+            groups[group_key] = entry
+        entry["shards"].append((shard_idx, safe_name))
+        entry["size_bytes"] += size_bytes
+        if declared_total > entry["declared_total"]:
+            entry["declared_total"] = declared_total
+
+    quants: list[dict[str, Any]] = []
+    for entry in groups.values():
+        shards_sorted = sorted(entry["shards"], key=lambda pair: (pair[0], pair[1]))
+        primary_file = shards_sorted[0][1]
+        shard_count = len(shards_sorted)
+        if entry["declared_total"] > 1 and shard_count < entry["declared_total"]:
+            warnings.append(
+                f"GGUF quant {entry['quant']} appears incomplete ({shard_count}/{entry['declared_total']} shards found)."
+            )
+        size_bytes = entry["size_bytes"]
+        size_gib = round(size_bytes / (1024.0 ** 3), 2) if size_bytes > 0 else None
+        quants.append(
+            {
+                "quant": entry["quant"],
+                "filename": primary_file,
+                "primary_file": primary_file,
+                "shard_count": shard_count,
+                "size_gib": size_gib,
+                "bits_per_weight": entry["bits_per_weight"],
+            }
+        )
+
+    quants.sort(
+        key=lambda q: (
+            q["bits_per_weight"] if q["bits_per_weight"] is not None else 999.0,
+            q["size_gib"] if q["size_gib"] is not None else 999999.0,
+            q["filename"],
+        )
+    )
+    return quants[:MAX_GGUF_QUANTS], mmproj_files, warnings
+
+
+def _select_default_gguf_quant(quants: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not quants:
+        return None
+    by_tag = {str(q["quant"]).upper(): q for q in quants}
+    for pref in _PREFERRED_GGUF_ORDER:
+        if pref.upper() in by_tag:
+            return by_tag[pref.upper()]
+    return quants[0]
+
+
+def _detect_safetensors_quant_and_dtype(
+    cfg: dict[str, Any],
+    api_data: dict[str, Any],
+    model_id: str,
+) -> tuple[float | None, str | None, bool, str | None]:
+    """Return ``(detected_bits, precision_label, fp8_kv_calibrated, quant_method)``."""
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    qcfg = cfg.get("quantization_config")
+    if not isinstance(qcfg, dict):
+        qcfg = text_cfg.get("quantization_config") if isinstance(text_cfg, dict) else None
+    if not isinstance(qcfg, dict):
+        qcfg = {}
+
+    low_id = model_id.lower()
+    fp8_kv_calibrated = ("fp8-kv" in low_id) or ("kv-calibrated" in low_id)
+
+    kv_scheme = qcfg.get("kv_cache_scheme")
+    if isinstance(kv_scheme, dict):
+        if kv_scheme.get("num_bits") == 8 or "fp8" in str(kv_scheme.get("type", "")).lower():
+            fp8_kv_calibrated = True
+    elif isinstance(kv_scheme, str) and ("fp8" in kv_scheme.lower() or "dynamic" in kv_scheme.lower()):
+        fp8_kv_calibrated = True
+
+    if "fp8" in str(qcfg.get("kv_cache_dtype") or "").lower():
+        fp8_kv_calibrated = True
+
+    quant_method = str(qcfg.get("quant_method") or qcfg.get("quant_type") or "").strip().lower() or None
+    detected_bits: float | None = None
+    precision_label: str | None = None
+
+    if quant_method:
+        if "fp8" in quant_method:
+            detected_bits = 8.0
+            precision_label = "FP8 + Calibrated FP8 KV" if fp8_kv_calibrated else "FP8 (8-bit)"
+        elif quant_method in ("awq", "gptq", "awq_marlin", "gptq_marlin", "marlin"):
+            bits = _safe_int(qcfg.get("bits")) or 4
+            detected_bits = float(bits)
+            precision_label = f"{quant_method.upper()} ({bits}-bit)"
+        elif quant_method == "bitsandbytes":
+            if qcfg.get("load_in_4bit"):
+                detected_bits = 4.0
+                precision_label = "BitsAndBytes (4-bit)"
+            elif qcfg.get("load_in_8bit"):
+                detected_bits = 8.0
+                precision_label = "BitsAndBytes (8-bit)"
+            else:
+                bits = _safe_int(qcfg.get("bits")) or 4
+                detected_bits = float(bits)
+                precision_label = f"BitsAndBytes ({bits}-bit)"
+        elif quant_method == "compressed-tensors":
+            bits_found: int | None = None
+            groups = qcfg.get("config_groups")
+            if isinstance(groups, dict):
+                for grp in groups.values():
+                    if isinstance(grp, dict) and isinstance(grp.get("weights"), dict):
+                        b = _safe_int(grp["weights"].get("num_bits"))
+                        if b:
+                            bits_found = b
+                            break
+            bits_val = bits_found or _safe_int(qcfg.get("bits")) or 8
+            detected_bits = float(bits_val)
+            if bits_val == 8:
+                precision_label = "FP8 + Calibrated FP8 KV" if fp8_kv_calibrated else "FP8 / W8 (8-bit)"
+            else:
+                precision_label = f"Compressed ({bits_val}-bit)"
+        elif "mxfp4" in quant_method or "fp4" in quant_method:
+            detected_bits = 4.0
+            precision_label = f"{quant_method.upper()} (4-bit)"
+        else:
+            bits = _safe_int(qcfg.get("bits"))
+            if bits:
+                detected_bits = float(bits)
+                precision_label = f"{quant_method.upper()} ({bits}-bit)"
+
+    # Inspect HF safetensors parameter dtype breakdown if no explicit quantization_config matched
+    if detected_bits is None:
+        st_info = api_data.get("safetensors")
+        params_map = st_info.get("parameters") if isinstance(st_info, dict) else None
+        if isinstance(params_map, dict) and params_map:
+            dominant_dtype = max(
+                ((str(k).upper(), int(v)) for k, v in params_map.items() if isinstance(v, (int, float)) and v > 0),
+                key=lambda kv: kv[1],
+                default=(None, 0),
+            )[0]
+            if dominant_dtype in ("F8_E4M3", "F8_E5M2"):
+                detected_bits = 8.0
+                precision_label = "FP8 + Calibrated FP8 KV" if fp8_kv_calibrated else "FP8 (8-bit)"
+                quant_method = quant_method or "fp8"
+            elif dominant_dtype in ("I4", "U4", "F4"):
+                detected_bits = 4.0
+                precision_label = "INT4 / FP4 (4-bit)"
+            elif dominant_dtype == "BF16":
+                detected_bits = 16.0
+                precision_label = "BF16 (16-bit)"
+            elif dominant_dtype == "F16":
+                detected_bits = 16.0
+                precision_label = "FP16 (16-bit)"
+            elif dominant_dtype == "F32":
+                detected_bits = 32.0
+                precision_label = "FP32 (32-bit)"
+
+    # Fallback to torch_dtype / dtype in config.json
+    if detected_bits is None:
+        raw_dtype = str(text_cfg.get("torch_dtype") or cfg.get("torch_dtype") or text_cfg.get("dtype") or "").lower()
+        if "bfloat16" in raw_dtype or raw_dtype == "bf16":
+            detected_bits = 16.0
+            precision_label = "BF16 (16-bit)"
+        elif "float16" in raw_dtype or raw_dtype in ("fp16", "half"):
+            detected_bits = 16.0
+            precision_label = "FP16 (16-bit)"
+        elif "float32" in raw_dtype or raw_dtype == "fp32":
+            detected_bits = 32.0
+            precision_label = "FP32 (32-bit)"
+        elif "fp8" in raw_dtype or "float8" in raw_dtype:
+            detected_bits = 8.0
+            precision_label = "FP8 (8-bit)"
+
+    return detected_bits, precision_label, fp8_kv_calibrated, quant_method
+
+
+def _extract_architecture_kv_params(
+    cfg: dict[str, Any],
+    *,
+    fp8_kv_calibrated: bool,
+    quant_method: str | None,
+) -> tuple[bool, str | None, dict[str, Any] | None, int | None]:
+    """Extract KV geometry, hybrid attention ratios, and MoE metadata from config.json."""
+    if not isinstance(cfg, dict) or not cfg:
+        return False, None, None, None
+
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    num_layers = _safe_int(text_cfg.get("num_hidden_layers") or text_cfg.get("n_layer"))
+    num_attn_heads = _safe_int(text_cfg.get("num_attention_heads") or text_cfg.get("n_head"))
+    num_kv_heads = _safe_int(text_cfg.get("num_key_value_heads") or text_cfg.get("num_kv_heads")) or num_attn_heads
+    hidden_size = _safe_int(text_cfg.get("hidden_size") or text_cfg.get("n_embd"))
+
+    head_dim = _safe_int(text_cfg.get("head_dim"))
+    if head_dim is None and hidden_size and num_attn_heads and hidden_size % num_attn_heads == 0:
+        head_dim = hidden_size // num_attn_heads
+
+    max_pos = _safe_int(
+        text_cfg.get("max_position_embeddings")
+        or cfg.get("max_position_embeddings")
+        or text_cfg.get("n_positions")
+    )
+
+    # Hybrid attention detection (e.g. Gated DeltaNet + Full Attention)
+    full_attn_layers: int | None = num_layers
+    linear_attn_layers = 0
+    layer_types = text_cfg.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        full_count = sum(
+            1
+            for lt in layer_types
+            if isinstance(lt, str) and ("full_attention" in lt.lower() or lt.lower() == "attention")
+        )
+        if full_count > 0:
+            full_attn_layers = full_count
+            linear_attn_layers = max(0, len(layer_types) - full_count)
+            if num_layers is None:
+                num_layers = len(layer_types)
+    else:
+        interval = _safe_int(text_cfg.get("full_attention_interval"))
+        if interval and interval > 1 and num_layers:
+            full_attn_layers = max(1, num_layers // interval)
+            linear_attn_layers = max(0, num_layers - full_attn_layers)
+
+    linear_state_gib_per_seq = 0.0
+    if linear_attn_layers > 0:
+        lin_v_heads = _safe_int(text_cfg.get("linear_num_value_heads"))
+        lin_k_dim = _safe_int(text_cfg.get("linear_key_head_dim"))
+        lin_v_dim = _safe_int(text_cfg.get("linear_value_head_dim"))
+        if lin_v_heads and lin_k_dim and lin_v_dim:
+            linear_state_gib_per_seq = (
+                linear_attn_layers * lin_v_heads * lin_k_dim * lin_v_dim * 4.0
+            ) / (1024.0 ** 3)
+        else:
+            linear_state_gib_per_seq = linear_attn_layers * 0.003
+
+    # MoE detection
+    num_local_experts = _safe_int(
+        text_cfg.get("num_local_experts")
+        or text_cfg.get("n_routed_experts")
+        or text_cfg.get("num_experts")
+    )
+    num_experts_per_tok = _safe_int(
+        text_cfg.get("num_experts_per_tok")
+        or text_cfg.get("num_selected_experts")
+    )
+    num_shared_experts = _safe_int(
+        text_cfg.get("n_shared_experts")
+        or text_cfg.get("num_shared_experts")
+    ) or 0
+
+    is_moe = bool(
+        num_local_experts
+        and num_experts_per_tok
+        and num_local_experts > 1
+        and num_experts_per_tok < num_local_experts
+    )
+    if is_moe:
+        assert num_local_experts is not None and num_experts_per_tok is not None
+        routed_ratio = (num_experts_per_tok + num_shared_experts) / float(num_local_experts + num_shared_experts)
+        active_param_ratio = round(min(1.0, max(0.05, 0.06 + 0.94 * routed_ratio)), 4)
+    else:
+        active_param_ratio = 1.0
+
+    arch_names = cfg.get("architectures")
+    arch_label = str(arch_names[0]) if isinstance(arch_names, list) and arch_names else str(
+        text_cfg.get("model_type") or cfg.get("model_type") or ""
+    )
+
+    arch_known = bool(num_layers and full_attn_layers and num_kv_heads and head_dim)
+    if not arch_known:
+        summary = arch_label or None
+        return False, summary, None, max_pos
+
+    assert num_layers is not None and full_attn_layers is not None and num_kv_heads is not None and head_dim is not None
+
+    parts: list[str] = []
+    if arch_label:
+        parts.append(arch_label)
+    if linear_attn_layers > 0:
+        parts.append(f"{num_layers}L ({full_attn_layers} full / {linear_attn_layers} linear)")
+    else:
+        parts.append(f"{num_layers}L")
+    parts.append(f"{num_kv_heads} KV heads x {head_dim}d")
+    if is_moe:
+        parts.append(f"MoE {num_experts_per_tok}/{num_local_experts}")
+    arch_summary = " · ".join(parts)
+
+    kv_params: dict[str, Any] = {
+        "num_hidden_layers": num_layers,
+        "full_attention_layers": full_attn_layers,
+        "linear_attention_layers": linear_attn_layers,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "fp8_kv_calibrated": bool(fp8_kv_calibrated),
+        "linear_state_gib_per_seq": round(linear_state_gib_per_seq, 4),
+        "quant_method": quant_method,
+        "is_moe": is_moe,
+        "active_param_ratio": active_param_ratio,
+        "num_experts_per_tok": num_experts_per_tok if is_moe else None,
+        "num_local_experts": num_local_experts if is_moe else None,
+    }
+    return True, arch_summary, kv_params, max_pos
+
+
+def _fetch_hf_config_json(model_id: str, headers: dict[str, str], timeout: float) -> dict[str, Any] | None:
+    """Best-effort bounded fetch of ``config.json`` from fixed huggingface.co origin."""
+    clean_id = validate_model_id(model_id)
+    url = f"{HF_BASE_URL}/{clean_id}/raw/main/config.json"
+    try:
+        resp = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=False)
+        if resp.status_code == 200:
+            return _parse_bounded_json(resp, MAX_CONFIG_RESPONSE_BYTES)
+    except Exception:
+        return None
+    return None
+
+
+def _compute_safetensors_weights_gib(siblings: list[Any], api_data: dict[str, Any], detected_bits: float | None) -> float | None:
+    total_bytes = 0
+    for item in siblings:
+        if not isinstance(item, dict):
+            continue
+        rfilename = str(item.get("rfilename") or "").strip().lower()
+        if rfilename.endswith(".safetensors"):
+            total_bytes += _extract_sibling_size(item)
+    if total_bytes > 0:
+        return round(total_bytes / (1024.0 ** 3), 2)
+
+    st_info = api_data.get("safetensors")
+    if isinstance(st_info, dict):
+        params_map = st_info.get("parameters")
+        if isinstance(params_map, dict) and params_map:
+            est_bytes = 0.0
+            for dtype_key, count in params_map.items():
+                if isinstance(count, (int, float)) and count > 0:
+                    bpe = _SAFETENSORS_DTYPE_BYTES.get(str(dtype_key).upper(), 2.0)
+                    est_bytes += float(count) * bpe
+            if est_bytes > 0:
+                return round(est_bytes / (1024.0 ** 3), 2)
+        total_params = st_info.get("total")
+        if isinstance(total_params, (int, float)) and total_params > 0 and detected_bits:
+            return round((float(total_params) * (detected_bits / 8.0)) / (1024.0 ** 3), 2)
+    return None
+
+
+def _base_error_result(
+    model_id: str,
+    *,
+    exists: bool,
+    gated: bool,
+    error: str,
+) -> dict[str, Any]:
+    return {
+        "verified": False,
+        "exists": exists,
+        "gated": gated,
+        "model_id": model_id,
+        "format": "unknown",
+        "recommended_engine": "vllm",
+        "detected_bits": None,
+        "precision_label": None,
+        "weights_gib": None,
+        "has_multiple_quants": False,
+        "gguf_quants": [],
+        "selected_gguf_quant": None,
+        "arch_known": False,
+        "arch_summary": None,
+        "kv_params": None,
+        "max_position_embeddings": None,
+        "warnings": [],
+        "error": error,
+    }
+
+
+def inspect_hf_model(
+    model_id: str,
+    hf_token: str = "",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Inspect a HuggingFace repository for format, quantizations, weight size, and KV/MoE geometry.
+
+    Raises ``ValueError`` if ``model_id`` does not match strict ``org/repo`` format.
+    Network errors, 404s, and 401/403 gated errors return a structured dict without crashing.
+    """
+    clean_id = validate_model_id(model_id)
+    clamped_timeout = max(1.0, min(30.0, float(timeout)))
+
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "llm-colab-studio-hf-inspector/1.0",
+    }
+    clean_token = (hf_token or "").strip()
+    if clean_token:
+        headers["Authorization"] = f"Bearer {clean_token}"
+
+    api_url = f"{HF_BASE_URL}/api/models/{clean_id}?blobs=true"
+    try:
+        resp = httpx.get(api_url, headers=headers, timeout=clamped_timeout, follow_redirects=False)
+    except httpx.TimeoutException:
+        return _base_error_result(
+            clean_id,
+            exists=False,
+            gated=False,
+            error="Timed out while contacting HuggingFace Hub. Please retry.",
+        )
+    except httpx.HTTPError:
+        return _base_error_result(
+            clean_id,
+            exists=False,
+            gated=False,
+            error="Unable to reach HuggingFace Hub.",
+        )
+
+    if resp.status_code == 404:
+        return _base_error_result(
+            clean_id,
+            exists=False,
+            gated=False,
+            error=f"Repository '{clean_id}' was not found on HuggingFace Hub.",
+        )
+    if resp.status_code in (401, 403):
+        return _base_error_result(
+            clean_id,
+            exists=True,
+            gated=True,
+            error=f"Repository '{clean_id}' is private or gated. Configure HF_TOKEN with access to inspect it.",
+        )
+    if resp.status_code != 200:
+        return _base_error_result(
+            clean_id,
+            exists=False,
+            gated=False,
+            error=f"HuggingFace Hub returned HTTP {resp.status_code}.",
+        )
+
+    api_data = _parse_bounded_json(resp, MAX_API_RESPONSE_BYTES)
+    if api_data is None:
+        return _base_error_result(
+            clean_id,
+            exists=True,
+            gated=False,
+            error="HuggingFace metadata response was invalid or exceeded size limits.",
+        )
+
+    warnings: list[str] = []
+    gated_raw = api_data.get("gated")
+    gated = bool(gated_raw) and str(gated_raw).lower() != "false"
+    if gated:
+        warnings.append("Repository is gated on HuggingFace; ensure HF_TOKEN has accepted access terms.")
+
+    siblings = api_data.get("siblings") if isinstance(api_data.get("siblings"), list) else []
+    gguf_quants, mmproj_files, gguf_warnings = _collect_gguf_quants(siblings)
+    warnings.extend(gguf_warnings)
+
+    has_safetensors = any(
+        isinstance(s, dict) and str(s.get("rfilename") or "").lower().endswith(".safetensors")
+        for s in siblings
+    ) or bool(api_data.get("safetensors"))
+
+    has_config_sibling = any(
+        isinstance(s, dict) and str(s.get("rfilename") or "").strip() == "config.json"
+        for s in siblings
+    )
+
+    is_gguf = bool(gguf_quants) and (not has_safetensors or "gguf" in clean_id.lower())
+    if is_gguf:
+        fmt = "gguf"
+        recommended_engine = "llama_cpp"
+    elif has_safetensors:
+        fmt = "safetensors"
+        recommended_engine = "vllm"
+    elif gguf_quants:
+        fmt = "gguf"
+        recommended_engine = "llama_cpp"
+    else:
+        fmt = "unknown"
+        recommended_engine = "vllm"
+
+    # Best-effort fetch of config.json (from repo itself, or for GGUF repos from cardData.base_model)
+    cfg_json: dict[str, Any] = {}
+    if has_config_sibling or fmt == "safetensors":
+        fetched_cfg = _fetch_hf_config_json(clean_id, headers, min(clamped_timeout, 8.0))
+        if fetched_cfg:
+            cfg_json = fetched_cfg
+
+    if not cfg_json and fmt == "gguf":
+        card_data = api_data.get("cardData") if isinstance(api_data.get("cardData"), dict) else {}
+        raw_base = card_data.get("base_model")
+        base_candidate: str | None = None
+        if isinstance(raw_base, str):
+            base_candidate = raw_base.strip()
+        elif isinstance(raw_base, list) and raw_base and isinstance(raw_base[0], str):
+            base_candidate = raw_base[0].strip()
+        if base_candidate:
+            try:
+                valid_base = validate_model_id(base_candidate)
+                if valid_base != clean_id:
+                    fetched_base = _fetch_hf_config_json(valid_base, headers, min(clamped_timeout, 6.0))
+                    if fetched_base:
+                        cfg_json = fetched_base
+            except ValueError:
+                pass
+
+    if fmt == "gguf":
+        selected = _select_default_gguf_quant(gguf_quants)
+        selected_tag = str(selected["quant"]) if selected else None
+        weights_gib = selected["size_gib"] if selected else None
+        detected_bits = selected["bits_per_weight"] if selected else None
+        if selected_tag and detected_bits:
+            precision_label: str | None = f"{selected_tag} (~{detected_bits:g}-bit)"
+        elif selected_tag:
+            precision_label = selected_tag
+        else:
+            precision_label = "GGUF"
+
+        arch_known, arch_summary, kv_params, max_pos = _extract_architecture_kv_params(
+            cfg_json,
+            fp8_kv_calibrated=False,
+            quant_method="gguf",
+        )
+        gguf_meta = api_data.get("gguf") if isinstance(api_data.get("gguf"), dict) else {}
+        if max_pos is None:
+            max_pos = _safe_int(gguf_meta.get("context_length"))
+        if not arch_summary and gguf_meta.get("architecture"):
+            arch_summary = f"GGUF ({gguf_meta['architecture']})"
+        if mmproj_files:
+            warnings.append(f"Excluded {len(mmproj_files)} vision projector file(s) (mmproj) from quant list.")
+    else:
+        detected_bits, precision_label, fp8_kv_calibrated, quant_method = _detect_safetensors_quant_and_dtype(
+            cfg_json,
+            api_data,
+            clean_id,
+        )
+        weights_gib = _compute_safetensors_weights_gib(siblings, api_data, detected_bits)
+        arch_known, arch_summary, kv_params, max_pos = _extract_architecture_kv_params(
+            cfg_json,
+            fp8_kv_calibrated=fp8_kv_calibrated,
+            quant_method=quant_method,
+        )
+        selected_tag = None
+        if fmt == "unknown":
+            warnings.append("No .gguf or .safetensors weight files were detected in this repository.")
+
+    if not arch_known:
+        warnings.append(
+            "Architecture KV-cache geometry (layers/heads) could not be verified from config.json."
+        )
+
+    return {
+        "verified": True,
+        "exists": True,
+        "gated": gated,
+        "model_id": clean_id,
+        "format": fmt,
+        "recommended_engine": recommended_engine,
+        "detected_bits": detected_bits,
+        "precision_label": precision_label,
+        "weights_gib": weights_gib,
+        "has_multiple_quants": fmt == "gguf" and len(gguf_quants) > 1,
+        "gguf_quants": gguf_quants,
+        "selected_gguf_quant": selected_tag,
+        "arch_known": arch_known,
+        "arch_summary": arch_summary,
+        "kv_params": kv_params,
+        "max_position_embeddings": max_pos,
+        "warnings": warnings,
+        "error": None,
+    }
+
+
+def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
+    """Validate and bound a ``model_meta`` payload before persisting to config/DB."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("model_meta must be a JSON object or null.")
+
+    raw_model_id = str(raw.get("model_id") or "").strip()
+    if not raw_model_id:
+        raise ValueError("model_meta.model_id is required.")
+    clean_model_id = validate_model_id(raw_model_id)
+
+    fmt = str(raw.get("format") or "unknown").strip().lower()
+    if fmt not in ("gguf", "safetensors", "unknown"):
+        fmt = "unknown"
+
+    rec_engine = str(raw.get("recommended_engine") or "vllm").strip().lower()
+    if rec_engine not in ("vllm", "sglang", "llama_cpp"):
+        rec_engine = "llama_cpp" if fmt == "gguf" else "vllm"
+
+    weights_gib = _safe_float(raw.get("weights_gib"))
+    if weights_gib is not None:
+        weights_gib = round(min(2000.0, weights_gib), 2)
+
+    detected_bits = _safe_float(raw.get("detected_bits"))
+    if detected_bits is not None:
+        detected_bits = round(min(64.0, detected_bits), 2)
+
+    precision_label = str(raw.get("precision_label") or "").strip()[:80] or None
+    arch_summary = str(raw.get("arch_summary") or "").strip()[:160] or None
+    selected_gguf_quant = str(raw.get("selected_gguf_quant") or "").strip()[:40] or None
+    max_pos = _safe_int(raw.get("max_position_embeddings"))
+    if max_pos is not None:
+        max_pos = min(10_000_000, max_pos)
+
+    clean_quants: list[dict[str, Any]] = []
+    raw_quants = raw.get("gguf_quants")
+    if isinstance(raw_quants, list):
+        for item in raw_quants[:MAX_GGUF_QUANTS]:
+            if not isinstance(item, dict):
+                continue
+            fname_raw = str(item.get("primary_file") or item.get("filename") or "").strip()
+            try:
+                safe_fname = validate_gguf_file(fname_raw)
+            except ValueError:
+                continue
+            q_tag = str(item.get("quant") or "GGUF").strip()[:32]
+            q_size = _safe_float(item.get("size_gib"))
+            q_bpw = _safe_float(item.get("bits_per_weight"))
+            q_shards = _safe_int(item.get("shard_count")) or 1
+            clean_quants.append(
+                {
+                    "quant": q_tag,
+                    "filename": safe_fname,
+                    "primary_file": safe_fname,
+                    "shard_count": min(256, q_shards),
+                    "size_gib": round(min(2000.0, q_size), 2) if q_size is not None else None,
+                    "bits_per_weight": round(min(64.0, q_bpw), 2) if q_bpw is not None else None,
+                }
+            )
+
+    clean_kv: dict[str, Any] | None = None
+    raw_kv = raw.get("kv_params")
+    if isinstance(raw_kv, dict):
+        n_layers = _safe_int(raw_kv.get("num_hidden_layers"))
+        full_layers = _safe_int(raw_kv.get("full_attention_layers")) or n_layers
+        kv_heads = _safe_int(raw_kv.get("num_key_value_heads"))
+        head_dim = _safe_int(raw_kv.get("head_dim"))
+        if n_layers and full_layers and kv_heads and head_dim:
+            lin_layers = max(0, int(raw_kv.get("linear_attention_layers") or 0))
+            lin_state = float(raw_kv.get("linear_state_gib_per_seq") or 0.0)
+            lin_state = round(max(0.0, min(16.0, lin_state)), 4)
+            is_moe = bool(raw_kv.get("is_moe", False))
+            active_ratio_raw = _safe_float(raw_kv.get("active_param_ratio"))
+            active_ratio = round(min(1.0, max(0.05, active_ratio_raw)), 4) if (is_moe and active_ratio_raw) else 1.0
+            clean_kv = {
+                "num_hidden_layers": min(512, n_layers),
+                "full_attention_layers": min(512, full_layers),
+                "linear_attention_layers": min(512, lin_layers),
+                "num_key_value_heads": min(512, kv_heads),
+                "head_dim": min(4096, head_dim),
+                "fp8_kv_calibrated": bool(raw_kv.get("fp8_kv_calibrated", False)),
+                "linear_state_gib_per_seq": lin_state,
+                "quant_method": str(raw_kv.get("quant_method") or "").strip()[:32] or None,
+                "is_moe": is_moe,
+                "active_param_ratio": active_ratio,
+                "num_experts_per_tok": _safe_int(raw_kv.get("num_experts_per_tok")) if is_moe else None,
+                "num_local_experts": _safe_int(raw_kv.get("num_local_experts")) if is_moe else None,
+            }
+
+    clean_warnings = [
+        str(w).strip()[:200]
+        for w in (raw.get("warnings") if isinstance(raw.get("warnings"), list) else [])[:10]
+        if str(w).strip()
+    ]
+
+    return {
+        "verified": bool(raw.get("verified", False)),
+        "exists": bool(raw.get("exists", False)),
+        "gated": bool(raw.get("gated", False)),
+        "model_id": clean_model_id,
+        "format": fmt,
+        "recommended_engine": rec_engine,
+        "detected_bits": detected_bits,
+        "precision_label": precision_label,
+        "weights_gib": weights_gib,
+        "has_multiple_quants": fmt == "gguf" and len(clean_quants) > 1,
+        "gguf_quants": clean_quants,
+        "selected_gguf_quant": selected_gguf_quant,
+        "arch_known": bool(clean_kv is not None),
+        "arch_summary": arch_summary,
+        "kv_params": clean_kv,
+        "max_position_embeddings": max_pos,
+        "warnings": clean_warnings,
+        "error": None,
+    }

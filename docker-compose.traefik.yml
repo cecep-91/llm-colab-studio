@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - db-net
+
+  colab-dashboard:
+    build: .
+    container_name: ${CONTAINER_NAME:-colab-dashboard}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      APP_ENV: production
+      COOKIE_SECURE: "true"
+      TUNNEL_BIND_HOSTS: 0.0.0.0
+      ALLOWED_ORIGINS: https://${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env}
+    volumes:
+      - colab_config:/home/appuser/.config/colab-cli
+      - colab_keyring:/home/appuser/.local/share/python_keyring
+      - dashboard_state:/app/.state
+    networks:
+      - db-net
+      - traefik-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-traefik}"
+      - "traefik.http.routers.llm-dashboard.rule=Host(`${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env}`)"
+      - "traefik.http.routers.llm-dashboard.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.llm-dashboard.tls=true"
+      - "traefik.http.routers.llm-dashboard.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.services.llm-dashboard.loadbalancer.server.port=8787"
+
+volumes:
+  pgdata:
+  colab_config:
+  colab_keyring:
+  dashboard_state:
+
+networks:
+  db-net:
+    internal: true
+  traefik-net:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik}

@@ -1,0 +1,40 @@
+# Environment & secrets
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+
+# Local runtime state & virtual environments
+.state
+.venv
+
+# Frontend build artifacts & dependencies
+frontend/node_modules
+frontend/dist
+frontend/tsconfig.tsbuildinfo
+
+# Python caches & bytecode
+__pycache__
+**/__pycache__
+*.pyc
+**/*.pyc
+*.pyo
+**/*.pyo
+.pytest_cache
+
+# Repository, docs, and Compose orchestration files
+.git
+.github
+.gitignore
+docs
+README.md
+LICENSE
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+SECURITY.md
+docker-compose.yml
+docker-compose.*.yml
+Dockerfile
+.DS_Store
+Thumbs.db
