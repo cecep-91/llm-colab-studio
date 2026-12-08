@@ -25,7 +25,7 @@ export function TelemetryTab({
   const vm = remote.vm || {};
 
   const vramUsedGib = gpu ? (gpu.mem_used_mib / 1024).toFixed(1) : "0.0";
-  const vramTotalGib = gpu ? (gpu.mem_total_mib / 1024).toFixed(1) : "—";
+  const vramTotalGib = gpu ? (gpu.mem_total_mib / 1024).toFixed(1) : "-";
   const vramPct = gpu && gpu.mem_total_mib > 0 ? Math.round((gpu.mem_used_mib / gpu.mem_total_mib) * 100) : 0;
 
   return (
@@ -54,7 +54,7 @@ export function TelemetryTab({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">
-              {gpu ? `${Math.round(gpu.util_pct)}% · ${Math.round(gpu.temp_c)}°C` : "—"}
+              {gpu ? `${Math.round(gpu.util_pct)}% · ${Math.round(gpu.temp_c)}°C` : "-"}
             </div>
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
               {gpu ? `${Math.round(gpu.power_w)}W / ${Math.round(gpu.power_limit_w)}W power draw` : "Idle"}
@@ -69,7 +69,7 @@ export function TelemetryTab({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">
-              {vm.ram_total_gib ? `${vm.ram_used_gib} / ${vm.ram_total_gib} GiB` : "—"}
+              {vm.ram_total_gib ? `${vm.ram_used_gib} / ${vm.ram_total_gib} GiB` : "-"}
             </div>
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
               {vm.cpu_count ? `${vm.cpu_count} vCPUs · load ${vm.load_1m ?? 0}` : "Waiting for probe"}
@@ -84,7 +84,7 @@ export function TelemetryTab({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">
-              {vm.disk_total_gib ? `${vm.disk_used_gib} / ${vm.disk_total_gib} GiB` : "—"}
+              {vm.disk_total_gib ? `${vm.disk_used_gib} / ${vm.disk_total_gib} GiB` : "-"}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
               Cached FP8 model weights &amp; CUDA kernels
@@ -170,7 +170,7 @@ export function TelemetryTab({
           <div>
             <CardTitle>vLLM Engine Output</CardTitle>
             <CardDescription>
-              Remote <code className="font-mono">/content/vllm.log</code> tail (PID {remote.vllm_pid ?? "—"})
+              Remote <code className="font-mono">/content/vllm.log</code> tail (PID {remote.vllm_pid ?? "-"})
             </CardDescription>
           </div>
           <Button size="sm" variant="secondary" onClick={() => setShowLogs((v) => !v)}>

@@ -3329,9 +3329,9 @@ class ColabEngineController:
                     self._mark_tos_required(assign_err)
                     return
                 if _GENERIC_503_CAPACITY_RE.search(assign_err):
-                    self.log(f"{gpu_label} temporarily unavailable (HTTP 503) — checking next option.", "warn")
+                    self.log(f"{gpu_label} temporarily unavailable (HTTP 503), checking next option.", "warn")
                 else:
-                    self.log(f"{gpu_label} slot busy — checking next option.", "warn")
+                    self.log(f"{gpu_label} slot busy, checking next option.", "warn")
                 post_fail, late_sess = self._reconcile_single_runtime(sess_name)
                 if post_fail == "adopt" and late_sess is not None:
                     self._clear_tos_required()

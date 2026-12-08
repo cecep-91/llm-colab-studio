@@ -42,7 +42,7 @@ export function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) {
           <CardHeader className="pb-4">
             <CardTitle>Administrator Sign In</CardTitle>
             <CardDescription>
-              Authenticated via Argon2id &amp; revocable PostgreSQL session tokens.
+              Sign in with your administrator email and password.
             </CardDescription>
           </CardHeader>
           <CardContent>

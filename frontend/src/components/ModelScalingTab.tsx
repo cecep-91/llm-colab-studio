@@ -1288,7 +1288,7 @@ export function ModelScalingTab({
               <div>
                 <CardTitle>Curated GGUF Models (Coding &amp; Security Research)</CardTitle>
                 <CardDescription>
-                  Multi-step Heretic &amp; full SFT GGUF repositories for llama.cpp — click any card or paste a custom HuggingFace GGUF repo above to inspect quants &amp; layer offload.
+                  Multi-step Heretic &amp; full SFT GGUF repositories for llama.cpp. Click any card or paste a custom HuggingFace GGUF repo above to inspect quants &amp; layer offload.
                 </CardDescription>
               </div>
               <Badge variant="default">llama-server · CUDA GGUF</Badge>
@@ -1351,7 +1351,7 @@ export function ModelScalingTab({
                 <CardTitle>Curated Open-Weight Models (Coding &amp; Security Research)</CardTitle>
                 <CardDescription>
                   Multi-step Heretic &amp; full SFT builds ready for{" "}
-                  {engine === "sglang" ? "SGLang RadixAttention" : "vLLM"} — or enter any custom HuggingFace repository above.
+                  {engine === "sglang" ? "SGLang RadixAttention" : "vLLM"}, or enter any custom HuggingFace repository above.
                 </CardDescription>
               </div>
               <Badge variant="default">
@@ -1431,7 +1431,7 @@ export function ModelScalingTab({
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {/* Experimental Token Speed Estimate Pill — strictly hidden when unknown */}
+              {/* Experimental Token Speed Estimate Pill (hidden when unknown) */}
               {tokenSpeed?.known && tokenSpeed.decode_tps_low != null && tokenSpeed.decode_tps_high != null ? (
                 <Badge
                   variant={
@@ -2324,7 +2324,7 @@ export function ModelScalingTab({
                   className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
                 >
                   <ShieldCheck className="h-4 w-4 shrink-0" />
-                  <span>Validated — safe allowlisted arguments only (no shell execution)</span>
+                  <span>Validated: safe allowlisted arguments only (no shell execution)</span>
                 </div>
               ) : commandStatus === "invalid" && commandError ? (
                 <div
@@ -2340,7 +2340,7 @@ export function ModelScalingTab({
               ) : commandStatus === "unvalidated" ? (
                 <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  <span>Command edited — click Validate Command to verify allowlisted flags before saving.</span>
+                  <span>Command edited. Click Validate Command to verify allowlisted flags before saving.</span>
                 </div>
               ) : null}
 

@@ -13,7 +13,7 @@
 </p>
 
 <details>
-<summary>More screenshots — Model &amp; Scaling (Dynamic Concurrency Calculator)</summary>
+<summary>More screenshots: Model &amp; Scaling (Dynamic Concurrency Calculator)</summary>
 <br />
 <p align="center">
   <img src="docs/assets/screenshot-scaling.png" alt="LLM Colab Studio Model and Scaling" width="100%" />
@@ -24,7 +24,7 @@
 
 - **One-Click Cloud GPU Serving:** Launch and manage open-weight models on Google Colab GPUs (`G4`, `H100`, `A100`, `L4`, or `T4`) and expose them locally or on your VPS under a clean model alias like `qwen3.8-27b`.
 - **Custom HuggingFace & GGUF Models:** Switch between vLLM, SGLang, or llama.cpp (GGUF), verify any HuggingFace model with automatic quantization detection and optional host RAM offload, and safely customize launch commands from the dashboard.
-- **Browser-Based Google Colab Sign-In:** Connect your Google Colab account directly inside the dashboard—no manual CLI setup needed.
+- **Browser-Based Google Colab Sign-In:** Connect your Google Colab account directly inside the dashboard, with no manual CLI setup needed.
 - **GPU Availability & Region View:** See your Colab account access, which GPUs are available, live Compute Unit usage, and your assigned datacenter region.
 - **Automatic Concurrency Sizing:** Dynamically tunes model concurrency for your GPU's memory so multiple requests run smoothly without out-of-memory crashes.
 - **Cost & Idle Auto-Stop Protection:** Guard your Compute Units with optional idle auto-stop, maximum session duration, and per-session CU spend limits.
@@ -32,7 +32,7 @@
 
 ---
 
-## Quick Start — Laptop / Desktop (Windows, macOS, Linux)
+## Quick Start (Windows, macOS, Linux)
 
 **Requirements:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows / macOS) or Docker Engine with Compose (Linux), plus a Google Colab account with Compute Units.
 
@@ -111,7 +111,7 @@ To stop later, run `docker compose down` (your login and settings stay saved). T
 
 ---
 
-## Optional — VPS with Traefik (HTTPS)
+## Optional: VPS with Traefik (HTTPS)
 
 If you already run **Traefik** on a VPS and want HTTPS access on your own domain:
 

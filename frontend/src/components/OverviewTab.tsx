@@ -101,7 +101,7 @@ function formatTierMeta(
 }
 
 function formatDuration(sec?: number): string {
-  if (!sec || sec <= 0) return "—";
+  if (!sec || sec <= 0) return "-";
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
@@ -453,7 +453,7 @@ export function OverviewTab({
             <p className="text-xs text-muted-foreground">{phaseMeta.subtitle}</p>
           </div>
 
-          {/* Strictly state-exclusive controls — never renders Launch alongside Online! */}
+          {/* State-exclusive controls: never render Launch alongside Online */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {isReady ? (
               <>
@@ -648,7 +648,7 @@ export function OverviewTab({
                 ? `~${Math.round(state.usage.estimated_hours_left)} hrs`
                 : state.usage.balance_cu != null
                 ? `${state.usage.balance_cu.toFixed(0)} CU`
-                : "—"}
+                : "-"}
             </div>
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
               {state.usage.balance_cu != null ? `${state.usage.balance_cu.toFixed(1)} CU left` : "Syncing usage"}
@@ -902,7 +902,7 @@ export function OverviewTab({
           <CardHeader className="flex-row items-center justify-between space-y-0">
             <div className="space-y-1">
               <CardTitle>Activity Feed</CardTitle>
-              <CardDescription>Live runtime orchestration &amp; tunnel events</CardDescription>
+              <CardDescription>Live runtime and tunnel events</CardDescription>
             </div>
             <Button size="sm" variant="ghost" onClick={onRefresh}>
               <RefreshCw className="h-3.5 w-3.5" />
