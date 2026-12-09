@@ -4850,6 +4850,41 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
         self.assertEqual(timeout_cls.created_count, 2)
         self.assertFalse(res_to_2["verified"])
 
+    def test_vllm_mm_encoder_attn_backend_and_cuda_ptx_mismatch_guard(self):
+        import ast
+        from backend.launch_args import build_canonical_launch_argv, validate_extra_args
+
+        # Allowlisted multimodal/vision flags validate cleanly
+        tokens = validate_extra_args("vllm", "--mm-encoder-attn-backend TORCH_SDPA --language-model-only")
+        self.assertEqual(tokens, ["--mm-encoder-attn-backend", "TORCH_SDPA", "--language-model-only"])
+        argv = build_canonical_launch_argv(
+            engine="vllm",
+            model="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+            served_model_name="qwen4",
+            max_model_len=262144,
+            max_num_seqs=5,
+            extra_args="--mm-encoder-attn-backend TORCH_SDPA",
+        )
+        self.assertIn("--mm-encoder-attn-backend", argv)
+        self.assertIn("TORCH_SDPA", argv)
+
+        # Invalid enum value is rejected
+        with self.assertRaises(ValueError):
+            validate_extra_args("vllm", "--mm-encoder-attn-backend INVALID_BACKEND")
+
+        # Generated remote vLLM bootstrap script parses as valid Python and includes CUDA_HOME/PATH + PTX guard
+        code = build_remote_vllm_launch_code(
+            model="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
+            served_name="qwen4",
+            max_num_seqs=5,
+            cfg={"max_model_len": 262144, "extra_vllm_args": "--gpu-memory-utilization 0.90"},
+        )
+        ast.parse(code)
+        self.assertIn('env["CUDA_HOME"] = "/usr/local/cuda"', code)
+        self.assertIn("_detect_cuda_ptx_mismatch", code)
+        self.assertIn('"--mm-encoder-attn-backend", "TORCH_SDPA"', code)
+        self.assertIn('"--attention-backend", "TRITON_ATTN"', code)
+
 
 if __name__ == "__main__":
     unittest.main()

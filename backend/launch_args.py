@@ -217,6 +217,17 @@ VLLM_FLAG_SPECS: tuple[FlagSpec, ...] = (
         choices=("FLASH_ATTN", "FLASHINFER", "TRITON_ATTN", "XFORMERS"),
         description="Attention kernel implementation.",
     ),
+    FlagSpec(
+        "--mm-encoder-attn-backend",
+        "enum",
+        choices=("TORCH_SDPA", "FLASH_ATTN", "FLASHINFER", "TRITON_ATTN"),
+        description="Vision/multimodal encoder attention backend (use TORCH_SDPA if FA2 PTX mismatches host CUDA driver).",
+    ),
+    FlagSpec(
+        "--language-model-only",
+        "bool",
+        description="Skip vision/multimodal encoder and load only the language model backbone.",
+    ),
 )
 
 SGLANG_FLAG_SPECS: tuple[FlagSpec, ...] = (

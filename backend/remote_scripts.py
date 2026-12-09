@@ -442,7 +442,7 @@ def build_remote_vllm_launch_code(
         }
     )
     return f"""
-import json, os, shutil, signal, subprocess, time, urllib.error, urllib.request
+import json, os, re, shutil, signal, subprocess, time, urllib.error, urllib.request
 
 cfg = json.loads({payload!r})
 env = None
@@ -550,6 +550,54 @@ try:
                 )
             vllm_bin = venv_vllm
 
+    venv_bin_dir = os.path.dirname(vllm_bin) if vllm_bin else (venv_dir + "/bin")
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for extra_bin in ("/usr/local/cuda/bin", venv_bin_dir):
+        if extra_bin and os.path.isdir(extra_bin) and extra_bin not in path_parts:
+            path_parts.insert(0, extra_bin)
+    env["PATH"] = os.pathsep.join(path_parts)
+    if not env.get("CUDA_HOME") and os.path.isdir("/usr/local/cuda"):
+        env["CUDA_HOME"] = "/usr/local/cuda"
+
+    def _parse_ver_pair(raw_text):
+        m = re.search(r"(\\d+)\\.(\\d+)", str(raw_text or ""))
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    def _detect_cuda_ptx_mismatch(py_exe):
+        driver_ver = None
+        cc_ver = None
+        torch_ver = None
+        try:
+            smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=8, shell=False)
+            m = re.search(r"CUDA Version:\\s*(\\d+)\\.(\\d+)", smi.stdout or "")
+            if m:
+                driver_ver = (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            pass
+        try:
+            cc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=8, shell=False,
+            )
+            first_cc = (cc.stdout or "").strip().splitlines()
+            if first_cc:
+                cc_ver = _parse_ver_pair(first_cc[0])
+        except Exception:
+            pass
+        try:
+            tc = subprocess.run(
+                [py_exe, "-c", "import torch; print(torch.version.cuda or '')"],
+                capture_output=True, text=True, timeout=15, shell=False,
+            )
+            torch_ver = _parse_ver_pair(tc.stdout)
+        except Exception:
+            pass
+        return driver_ver, torch_ver, cc_ver
+
+    vllm_py = venv_py if (vllm_bin == venv_vllm and os.path.exists(venv_py)) else (shutil.which("python3") or "python3")
+    driver_cuda, torch_cuda, gpu_cc = _detect_cuda_ptx_mismatch(vllm_py)
+    ptx_mismatch_notes = []
+
     cmd = list(cfg["cmd_argv"])
     if cmd and cmd[0] == "vllm":
         cmd[0] = vllm_bin
@@ -559,8 +607,26 @@ try:
         cmd.extend(["--kv-cache-dtype", "auto"])
     if not has_prebaked_quant and "--quantization" not in cmd and "--dtype" not in cmd:
         cmd.extend(["--quantization", "fp8"])
+    if driver_cuda and torch_cuda and driver_cuda < torch_cuda and gpu_cc and gpu_cc != (8, 0):
+        cc_label = "sm_" + str(gpu_cc[0]) + str(gpu_cc[1])
+        drv_label = str(driver_cuda[0]) + "." + str(driver_cuda[1])
+        whl_label = str(torch_cuda[0]) + "." + str(torch_cuda[1])
+        if "--mm-encoder-attn-backend" not in cmd and "--language-model-only" not in cmd:
+            cmd.extend(["--mm-encoder-attn-backend", "TORCH_SDPA"])
+            ptx_mismatch_notes.append(
+                "[bootstrap] Detected host driver CUDA " + drv_label + " < vLLM wheel CUDA " + whl_label
+                + " on " + cc_label + "; setting --mm-encoder-attn-backend TORCH_SDPA to avoid FA2 PTX mismatch.\\n"
+            )
+        if not is_qwen4 and "--attention-backend" not in cmd:
+            cmd.extend(["--attention-backend", "TRITON_ATTN"])
+            ptx_mismatch_notes.append(
+                "[bootstrap] Detected host driver CUDA " + drv_label + " < vLLM wheel CUDA " + whl_label
+                + " on " + cc_label + "; setting --attention-backend TRITON_ATTN to avoid FA2 PTX mismatch.\\n"
+            )
 
     with open("/content/vllm.log", "a") as lf:
+        for note in ptx_mismatch_notes:
+            lf.write(note)
         lf.write("[bootstrap] Launching vllm alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(cmd) + "\\n")
         lf.flush()
         proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
@@ -621,7 +687,7 @@ def build_remote_sglang_launch_code(
         }
     )
     return f"""
-import json, os, shutil, signal, subprocess, time, urllib.error, urllib.request
+import json, os, re, shutil, signal, subprocess, time, urllib.error, urllib.request
 
 cfg = json.loads({payload!r})
 env = None
