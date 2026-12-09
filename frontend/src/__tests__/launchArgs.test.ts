@@ -3,6 +3,8 @@ import {
   DEFAULT_EXTRA_LLAMA_ARGS,
   DEFAULT_EXTRA_SGLANG_ARGS,
   DEFAULT_EXTRA_VLLM_ARGS,
+  DEFAULT_MODEL_ID,
+  DEFAULT_SERVED_MODEL_NAME,
   buildGeneratedCommand,
   formatFlagConstraint,
   formatTpsRange,
@@ -14,12 +16,16 @@ import {
 
 describe("launchArgs parsing and mutation", () => {
   it("extracts values and bool flags from vLLM and SGLang extra args", () => {
-    expect(getExtraFlagValue("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--gpu-memory-utilization")).toBe("0.92");
-    expect(getExtraFlagValue("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--tool-call-parser")).toBe("qwen3_coder");
+    expect(DEFAULT_MODEL_ID).toBe("Qwen/Qwen4-35B-A3B-FP8");
+    expect(DEFAULT_SERVED_MODEL_NAME).toBe("qwen4-35b-a3b");
+    expect(getExtraFlagValue("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--gpu-memory-utilization")).toBe("0.90");
+    expect(getExtraFlagValue("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--tool-call-parser")).toBe("qwen4");
+    expect(getExtraFlagValue("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--reasoning-parser")).toBe("qwen4");
     expect(hasExtraBoolFlag("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--enable-chunked-prefill")).toBe(true);
-    expect(hasExtraBoolFlag("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--trust-remote-code")).toBe(false);
+    expect(hasExtraBoolFlag("vllm", DEFAULT_EXTRA_VLLM_ARGS, "--trust-remote-code")).toBe(true);
 
     expect(getExtraFlagValue("sglang", DEFAULT_EXTRA_SGLANG_ARGS, "--mem-fraction-static")).toBe("0.88");
+    expect(getExtraFlagValue("sglang", DEFAULT_EXTRA_SGLANG_ARGS, "--tool-call-parser")).toBe("qwen4");
     expect(getExtraFlagValue("sglang", "--kv-cache-dtype=fp8_e4m3", "--kv-cache-dtype")).toBe("fp8_e4m3");
   });
 

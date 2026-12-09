@@ -38,10 +38,11 @@ import type { ToastVariant } from "@/lib/toast";
 import {
   ALL_GPU_SPECS,
   CONTEXT_PRESETS,
-  CURATED_GGUF_EXAMPLES,
   DEFAULT_EXTRA_LLAMA_ARGS,
   DEFAULT_EXTRA_SGLANG_ARGS,
   DEFAULT_EXTRA_VLLM_ARGS,
+  DEFAULT_MODEL_ID,
+  DEFAULT_SERVED_MODEL_NAME,
   ENGINE_OPTIONS,
   HIGH_VRAM_GPU_SPECS,
   buildGeneratedCommand,
@@ -141,7 +142,7 @@ export function ModelScalingTab({
   onRestartEngine: () => Promise<void> | void;
   onToast: (msg: string, variant?: ToastVariant) => void;
 }) {
-  const { config, curated_models, state } = snapshot;
+  const { config, state } = snapshot;
   const connectedEmail = state.account.email || "";
   const gpuAvail = state.gpu_availability;
   const canLaunch = Boolean(gpuAvail?.can_launch);
@@ -699,6 +700,38 @@ export function ModelScalingTab({
     setCommandError(null);
   }
 
+  function handleUseDefaultModel() {
+    setFormDirty(true);
+    setModel(DEFAULT_MODEL_ID);
+    setGgufFile("");
+    setGgufQuant("");
+    setInspectError(null);
+    setCommandDirty(false);
+    setCommandStatus("idle");
+    setCommandError(null);
+    if (engine === "llama_cpp") {
+      setEngine("vllm");
+    }
+    setExtraVllmArgs((prev) => {
+      let next = updateExtraBoolFlag("vllm", prev, "--trust-remote-code", true);
+      next = updateExtraValueFlag("vllm", next, "--reasoning-parser", "qwen4");
+      next = updateExtraValueFlag("vllm", next, "--tool-call-parser", "qwen4");
+      next = updateExtraBoolFlag("vllm", next, "--enable-auto-tool-choice", true);
+      return next;
+    });
+    setExtraSglangArgs((prev) => {
+      let next = updateExtraBoolFlag("sglang", prev, "--trust-remote-code", true);
+      next = updateExtraValueFlag("sglang", next, "--attention-backend", "");
+      next = updateExtraValueFlag("sglang", next, "--reasoning-parser", "qwen4");
+      next = updateExtraValueFlag("sglang", next, "--tool-call-parser", "qwen4");
+      return next;
+    });
+    setGpuChain((prev) => {
+      const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
+      return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
+    });
+  }
+
   function handleEngineChange(nextEngine: EngineId) {
     setFormDirty(true);
     setEngine(nextEngine);
@@ -1045,7 +1078,7 @@ export function ModelScalingTab({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>Inference Engine &amp; Model Checkpoint</CardTitle>
             <Badge variant="outline" className="font-mono text-[11px]">
-              {engineAliasFlag} {servedName || "qwen3.8-27b"}
+              {engineAliasFlag} {servedName || DEFAULT_SERVED_MODEL_NAME}
             </Badge>
           </div>
         </CardHeader>
@@ -1117,12 +1150,23 @@ export function ModelScalingTab({
                   setServedName(e.target.value);
                   setCommandDirty(false);
                 }}
-                placeholder="qwen3.8-27b"
+                placeholder={DEFAULT_SERVED_MODEL_NAME}
               />
             </div>
 
             <div className="space-y-1.5 lg:col-span-7">
-              <Label htmlFor="custom-hf-input">HuggingFace Repository (org/repo)</Label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label htmlFor="custom-hf-input">HuggingFace Repository (org/repo)</Label>
+                {engine !== "llama_cpp" && model.trim() !== DEFAULT_MODEL_ID ? (
+                  <button
+                    type="button"
+                    onClick={handleUseDefaultModel}
+                    className="font-mono text-[11px] text-muted-foreground hover:text-foreground underline-offset-4 hover:underline cursor-pointer"
+                  >
+                    Reset to default ({DEFAULT_MODEL_ID})
+                  </button>
+                ) : null}
+              </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Input
                   id="custom-hf-input"
@@ -1138,7 +1182,7 @@ export function ModelScalingTab({
                     setInspectError(null);
                     setCommandDirty(false);
                   }}
-                  placeholder={engine === "llama_cpp" ? "unsloth/Qwen3-32B-GGUF" : "org/model-repo"}
+                  placeholder={engine === "llama_cpp" ? "org/model-gguf" : DEFAULT_MODEL_ID}
                 />
                 <ActionTooltip
                   content="Inspect this HuggingFace repo to verify weights, precision, GGUF quants, and KV cache architecture"
@@ -1175,46 +1219,20 @@ export function ModelScalingTab({
                   </div>
                   <p className="text-muted-foreground leading-relaxed">
                     {modelFormatMismatch === "need_gguf"
-                      ? "llama.cpp requires a GGUF repository. Pick a curated GGUF model below or verify a GGUF repo on HuggingFace."
-                      : `${engineDisplayShort} expects FP8 / Safetensors weights rather than GGUF. Pick a curated Safetensors model below or update the repo.`}
+                      ? "llama.cpp requires a GGUF repository. Enter a GGUF HuggingFace repo above and click Verify Model."
+                      : `${engineDisplayShort} expects FP8 / Safetensors weights rather than GGUF. Enter a Safetensors repo above or use the default Qwen4 35B-A3B FP8 checkpoint.`}
                   </p>
                 </div>
               </div>
-              {modelFormatMismatch === "need_gguf" && CURATED_GGUF_EXAMPLES[0] ? (
+              {modelFormatMismatch === "need_safetensors" ? (
                 <Button
                   type="button"
                   size="sm"
                   variant="secondary"
                   className="shrink-0 w-full sm:w-auto"
-                  onClick={() => {
-                    const rec = CURATED_GGUF_EXAMPLES[0];
-                    setFormDirty(true);
-                    setModel(rec.id);
-                    setGgufQuant("");
-                    setGgufFile("");
-                    setCommandDirty(false);
-                    void handleVerifyModel(rec.id);
-                  }}
+                  onClick={handleUseDefaultModel}
                 >
-                  Use {CURATED_GGUF_EXAMPLES[0].name}
-                </Button>
-              ) : modelFormatMismatch === "need_safetensors" && curated_models[0] ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  className="shrink-0 w-full sm:w-auto"
-                  onClick={() => {
-                    const rec = curated_models[0];
-                    setFormDirty(true);
-                    setModel(rec.id);
-                    setGgufQuant("");
-                    setGgufFile("");
-                    setInspectError(null);
-                    setCommandDirty(false);
-                  }}
-                >
-                  Use {curated_models[0].name}
+                  Use Default (Qwen4 35B-A3B FP8)
                 </Button>
               ) : null}
             </Alert>
@@ -1370,185 +1388,6 @@ export function ModelScalingTab({
           ) : null}
         </CardContent>
       </Card>
-
-      {/* Engine-Aware Dynamic Tiling Model Presets (accessible sibling button + HF link, zero nested interactive elements) */}
-      {engine === "llama_cpp" ? (
-        <Card>
-          <CardHeader className="pb-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle>Curated GGUF Models</CardTitle>
-              <Badge variant="default" className="font-mono text-[11px]">llama-server · CUDA GGUF</Badge>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-3" data-dynamic-tiles="curated-gguf">
-            {[CURATED_GGUF_EXAMPLES.slice(0, 2), CURATED_GGUF_EXAMPLES.slice(2, 4)].map((pair, rowIdx) => (
-              <DynamicTileRow key={rowIdx} count={pair.length} expandedWeight={1.85} compressedWeight={0.72}>
-                {(_active, tileProps) =>
-                  pair.map((item, idx) => {
-                    const active = model.trim().toLowerCase() === item.id.toLowerCase();
-                    return (
-                      <div
-                        key={item.id}
-                        {...tileProps(idx)}
-                        className={`dtile-card text-left rounded-xl border px-4 py-3 xl:h-[72px] ${
-                          active
-                            ? "border-emerald-500/60 bg-emerald-500/8 ring-1 ring-emerald-500/25"
-                            : "border-border bg-muted/20 hover:bg-muted/40"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          aria-label={`Select ${item.name}`}
-                          aria-pressed={active}
-                          onClick={() => {
-                            setFormDirty(true);
-                            setModel(item.id);
-                            setGgufQuant("");
-                            setGgufFile("");
-                            setCommandDirty(false);
-                            void handleVerifyModel(item.id);
-                          }}
-                          className="absolute inset-0 z-0 rounded-xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        />
-                        <div className="dtile-split relative z-10 pointer-events-none">
-                          <div className="dtile-main">
-                            <div className="flex items-center justify-between gap-2 min-w-0">
-                              <span className="text-sm font-semibold truncate">{item.name}</span>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <Badge variant={item.gated ? "warning" : active ? "success" : "outline"} className="whitespace-nowrap text-[10px]">
-                                  {item.badge}
-                                </Badge>
-                                {active ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : null}
-                              </div>
-                            </div>
-                            <div className="mt-1 flex items-center justify-between gap-2 min-w-0">
-                              <span className="font-mono text-[11px] text-muted-foreground truncate">{item.id}</span>
-                              {item.gated ? (
-                                <a
-                                  href={`https://huggingface.co/${item.id}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="pointer-events-auto relative z-20 shrink-0 text-[11px] font-medium text-amber-500 hover:underline"
-                                >
-                                  Accept on HF
-                                </a>
-                              ) : null}
-                            </div>
-                          </div>
-                          <div className="dtile-aside text-[11px] text-muted-foreground leading-snug line-clamp-2">
-                            {item.summary}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                }
-              </DynamicTileRow>
-            ))}
-          </CardContent>
-        </Card>
-      ) : (
-        <Card>
-          <CardHeader className="pb-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle>Curated Open-Weight Models</CardTitle>
-              <Badge variant="default" className="font-mono text-[11px]">
-                <Lock className="h-3 w-3" />
-                FP8 Weights · Auto/BF16 KV
-              </Badge>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-3" data-dynamic-tiles="curated-fp8">
-            {Array.from({ length: Math.ceil(curated_models.length / 2) }, (_, r) =>
-              curated_models.slice(r * 2, r * 2 + 2)
-            ).map((pair, rowIdx) => (
-              <DynamicTileRow key={rowIdx} count={pair.length} expandedWeight={1.85} compressedWeight={0.72}>
-                {(_active, tileProps) =>
-                  pair.map((item, idx) => {
-                    const active = model === item.id;
-                    return (
-                      <div
-                        key={item.id}
-                        {...tileProps(idx)}
-                        className={`dtile-card text-left rounded-xl border px-4 py-3 xl:h-[72px] ${
-                          active
-                            ? "border-emerald-500/60 bg-emerald-500/8 ring-1 ring-emerald-500/25"
-                            : "border-border bg-muted/20 hover:bg-muted/40"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          aria-label={`Select ${item.name}`}
-                          aria-pressed={active}
-                          onClick={() => {
-                            setFormDirty(true);
-                            setModel(item.id);
-                            setGgufFile("");
-                            setGgufQuant("");
-                            setInspectError(null);
-                            setCommandDirty(false);
-                            const isQwen4 = item.id.toLowerCase().includes("qwen4");
-                            if (isQwen4) {
-                              setExtraVllmArgs((prev) => {
-                                let next = updateExtraBoolFlag("vllm", prev, "--trust-remote-code", true);
-                                next = updateExtraValueFlag("vllm", next, "--reasoning-parser", "qwen4");
-                                next = updateExtraValueFlag("vllm", next, "--tool-call-parser", "qwen4");
-                                next = updateExtraBoolFlag("vllm", next, "--enable-auto-tool-choice", true);
-                                return next;
-                              });
-                              setExtraSglangArgs((prev) => {
-                                let next = updateExtraBoolFlag("sglang", prev, "--trust-remote-code", true);
-                                next = updateExtraValueFlag("sglang", next, "--attention-backend", "");
-                                next = updateExtraValueFlag("sglang", next, "--reasoning-parser", "qwen4");
-                                next = updateExtraValueFlag("sglang", next, "--tool-call-parser", "qwen4");
-                                return next;
-                              });
-                            }
-                            setGpuChain((prev) => {
-                              const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
-                              return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
-                            });
-                          }}
-                          className="absolute inset-0 z-0 rounded-xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        />
-                        <div className="dtile-split relative z-10 pointer-events-none">
-                          <div className="dtile-main">
-                            <div className="flex items-center justify-between gap-2 min-w-0">
-                              <span className="text-sm font-semibold truncate">{item.name}</span>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <Badge variant={item.gated ? "warning" : active ? "success" : "outline"} className="whitespace-nowrap text-[10px]">
-                                  {item.badge}
-                                </Badge>
-                                {active ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : null}
-                              </div>
-                            </div>
-                            <div className="mt-1 flex items-center justify-between gap-2 min-w-0">
-                              <span className="font-mono text-[11px] text-muted-foreground truncate">{item.id}</span>
-                              {item.gated ? (
-                                <a
-                                  href={`https://huggingface.co/${item.id}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="pointer-events-auto relative z-20 shrink-0 text-[11px] font-medium text-amber-500 hover:underline"
-                                >
-                                  Accept on HF
-                                </a>
-                              ) : null}
-                            </div>
-                          </div>
-                          <div className="dtile-aside text-[11px] text-muted-foreground leading-snug line-clamp-2">
-                            {item.summary}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                }
-              </DynamicTileRow>
-            ))}
-          </CardContent>
-        </Card>
-      )}
 
       {/* Dynamic VRAM, Host RAM Offload & Concurrency Calculator */}
       <Card>

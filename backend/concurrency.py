@@ -33,8 +33,20 @@ DEFAULT_COLAB_HOST_RAM_GIB: dict[str, float] = {
     "T4": 51.0,
 }
 
-# Curated open-weight model profiles (verified against HuggingFace config.json & safetensors sizes)
+# Known open-weight model profiles (verified against HuggingFace config.json & safetensors sizes)
 CURATED_MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "qwen/qwen4-35b-a3b-fp8": {
+        "weights_gib": 56.03,
+        "overhead_gib": 4.2,
+        "total_layers": 40,
+        "full_attn_layers": 10,
+        "kv_heads": 2,
+        "head_dim": 256,
+        "linear_state_gib": 0.09,
+        "fp8_kv_calibrated": False,
+        "is_moe": True,
+        "active_param_ratio": 0.0894,
+    },
     "cbert33/qwen3.8-27b-turbo-fable-cold-fusion-735-882-heretic-uncensored-fp8-kv-calibrated": {
         "weights_gib": 33.6,
         "overhead_gib": 4.2,

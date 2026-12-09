@@ -34,43 +34,8 @@ export const ENGINE_OPTIONS: Array<{
   },
 ];
 
-export const CURATED_GGUF_EXAMPLES: Array<{
-  id: string;
-  name: string;
-  badge: string;
-  summary: string;
-  gated?: boolean;
-}> = [
-  {
-    id: "DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF",
-    name: "Cold-Fusion 27B NEO-Coder",
-    badge: "Recommended",
-    summary:
-      "Multi-step Cold-Fusion Heretic GGUF tuned for coding, reasoning, and agentic tool use (25 quants from Q4_K_M ~17 GiB to Q8_0).",
-  },
-  {
-    id: "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
-    name: "Qwen4 35B-A3B Heretic v2",
-    badge: "Fast MoE",
-    summary:
-      "Multi-step Heretic v2 GGUF of Qwen4 35B MoE (3B active params) with Unsloth & GSQ-RCO quants and smooth GPU/RAM layer offload.",
-  },
-  {
-    id: "bartowski/NousResearch_Arete-27B-GGUF",
-    name: "Nous Arete 27B (GGUF)",
-    badge: "Full SFT",
-    summary:
-      "Imatrix GGUF conversion of Nous Research's 1,202-step full SFT for coding & security research (26 quants; Q4_K_M ~16 GiB fits L4 24GB).",
-  },
-  {
-    id: "orcarouter/Qwen3.8-27B-Uncensored-GGUF",
-    name: "OrcaRouter 27B (GGUF)",
-    badge: "HF Token Required",
-    summary:
-      "Gated OrcaRouter 27B GGUF for unrestricted coding and cybersecurity workflows (16 quants, ~15.7 GiB at Q4_K_M). Accept HF model page & set HF_TOKEN.",
-    gated: true,
-  },
-];
+export const DEFAULT_MODEL_ID = "Qwen/Qwen4-35B-A3B-FP8";
+export const DEFAULT_SERVED_MODEL_NAME = "qwen4-35b-a3b";
 
 export const HIGH_VRAM_GPU_SPECS: Array<{ tier: GpuTier; label: string }> = [
   { tier: "G4", label: "G4 (96GB)" },
@@ -86,9 +51,9 @@ export const ALL_GPU_SPECS: Array<{ tier: GpuTier; label: string }> = [
 
 // Matches backend/colab_engine.py defaults exactly
 export const DEFAULT_EXTRA_VLLM_ARGS =
-  "--gpu-memory-utilization 0.92 --max-num-batched-tokens 16384 --enable-chunked-prefill --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder";
+  "--gpu-memory-utilization 0.90 --kv-cache-dtype auto --enable-chunked-prefill --trust-remote-code --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4";
 export const DEFAULT_EXTRA_SGLANG_ARGS =
-  "--mem-fraction-static 0.88 --reasoning-parser auto --tool-call-parser auto";
+  "--mem-fraction-static 0.88 --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4";
 export const DEFAULT_EXTRA_LLAMA_ARGS =
   "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999";
 
@@ -102,6 +67,7 @@ const BOOL_FLAGS_BY_ENGINE: Record<EngineId, Set<string>> = {
     "--enable-auto-tool-choice",
     "--trust-remote-code",
     "--disable-flashinfer-autotune",
+    "--language-model-only",
   ]),
   sglang: new Set([
     "--enable-mixed-chunk",
@@ -249,7 +215,7 @@ export function buildGeneratedCommand({
   ramOffloadFlag: string | null;
 }): string {
   const cleanModel = model.trim() || "org/repo";
-  const cleanAlias = servedName.trim() || "qwen3.8-27b";
+  const cleanAlias = servedName.trim() || DEFAULT_SERVED_MODEL_NAME;
   const mergedExtra = ramOffloadFlag
     ? mergeExtraFlagString(engine, extraArgs, ramOffloadFlag)
     : extraArgs.trim();

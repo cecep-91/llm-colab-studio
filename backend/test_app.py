@@ -62,6 +62,7 @@ from backend.colab_engine import (  # noqa: E402
     COLAB_KEYRING_SERVICE,
     COLAB_KEYRING_USERNAME,
     COLAB_PUBLIC_SCOPES,
+    CURATED_MODELS,
     DEFAULT_MODEL,
     DEFAULT_SERVED_NAME,
     GOOGLE_AUTH_URL_PREFIX,
@@ -245,9 +246,37 @@ def _restore_tunnel_state(ctrl, prev: dict) -> None:
 
 class ConcurrencyAndEngineTests(unittest.TestCase):
     def test_concurrency_calculator_across_gpus_and_kv_types(self):
-        # Default curated setup: A100-80GB + Cold-Fusion calibrated FP8 KV @ 262,144 context -> 4 users
-        a100_fp8 = calculate_concurrency(
+        # Official default model: Qwen/Qwen4-35B-A3B-FP8 @ 262,144 context (0.90 util) -> G4=5, A100=2, H100=2
+        self.assertEqual(DEFAULT_MODEL, "Qwen/Qwen4-35B-A3B-FP8")
+        self.assertEqual(len(CURATED_MODELS), 1)
+        self.assertEqual(CURATED_MODELS[0]["id"], "Qwen/Qwen4-35B-A3B-FP8")
+
+        a100_default = calculate_concurrency(
             model_id=DEFAULT_MODEL,
+            max_model_len=262144,
+            gpu_name_or_tier="NVIDIA A100-SXM4-80GB",
+            detected_vram_mib=81920.0,
+            gpu_mem_util=0.90,
+        )
+        self.assertEqual(a100_default["gpu_tier"], "A100")
+        self.assertTrue(a100_default["known"])
+        self.assertEqual(a100_default["recommended_seqs"], 2)
+        self.assertEqual(a100_default["by_gpu"]["G4"], 5)
+        self.assertEqual(a100_default["by_gpu"]["A100"], 2)
+        self.assertEqual(a100_default["by_gpu"]["H100"], 2)
+
+        g4_default = calculate_concurrency(
+            model_id=DEFAULT_MODEL,
+            max_model_len=262144,
+            gpu_name_or_tier="G4",
+            gpu_mem_util=0.90,
+        )
+        self.assertEqual(g4_default["recommended_seqs"], 5)
+
+        # Calibrated FP8 KV profile: A100-80GB @ 262,144 -> 4 users, G4 -> 6 users
+        cold_fusion = "cbert33/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-FP8-KV-Calibrated"
+        a100_fp8 = calculate_concurrency(
+            model_id=cold_fusion,
             max_model_len=262144,
             gpu_name_or_tier="NVIDIA A100-SXM4-80GB",
             detected_vram_mib=81920.0,
@@ -258,15 +287,14 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
         self.assertEqual(a100_fp8["by_gpu"]["A100"], 4)
         self.assertEqual(a100_fp8["by_gpu"]["H100"], 4)
 
-        # G4 96GB + Cold-Fusion calibrated FP8 KV @ 262,144 -> 6 users
         g4_fp8 = calculate_concurrency(
-            model_id=DEFAULT_MODEL,
+            model_id=cold_fusion,
             max_model_len=262144,
             gpu_name_or_tier="G4",
         )
         self.assertEqual(g4_fp8["recommended_seqs"], 6)
 
-        # A100-80GB + Qwen4-35B-A3B Heretic MoE @ 131,072 -> fits with calibrated MoE decode speed
+        # A100-80GB + Qwen4-35B-A3B MoE @ 131,072 -> fits with calibrated MoE decode speed
         a100_q4_moe = calculate_concurrency(
             model_id="Jaython/Qwen4-35B-A3B-FP8-Uncensored",
             max_model_len=131072,
@@ -287,17 +315,17 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
         self.assertEqual(a100_orca["recommended_seqs"], 2)
 
     def test_simple_served_model_name_and_launch_script(self):
-        self.assertEqual(DEFAULT_SERVED_NAME, "qwen3.8-27b")
+        self.assertEqual(DEFAULT_SERVED_NAME, "qwen4-35b-a3b")
         code = build_remote_vllm_launch_code(
             model=DEFAULT_MODEL,
-            served_name="qwen3.8-27b",
-            max_num_seqs=4,
-            cfg={"max_model_len": 262144, "extra_vllm_args": "--gpu-memory-utilization 0.92"},
+            served_name=DEFAULT_SERVED_NAME,
+            max_num_seqs=5,
+            cfg={"max_model_len": 262144, "extra_vllm_args": "--gpu-memory-utilization 0.90"},
         )
         self.assertIn('cmd = list(cfg["cmd_argv"])', code)
         embedded = _extract_remote_cfg(code)
-        self.assertEqual(embedded["served_name"], "qwen3.8-27b")
-        self.assertEqual(embedded["max_num_seqs"], 4)
+        self.assertEqual(embedded["served_name"], "qwen4-35b-a3b")
+        self.assertEqual(embedded["max_num_seqs"], 5)
         self.assertEqual(
             embedded["cmd_argv"][:9],
             [
@@ -305,11 +333,11 @@ class ConcurrencyAndEngineTests(unittest.TestCase):
                 "serve",
                 DEFAULT_MODEL,
                 "--served-model-name",
-                "qwen3.8-27b",
+                "qwen4-35b-a3b",
                 "--max-model-len",
                 "262144",
                 "--max-num-seqs",
-                "4",
+                "5",
             ],
         )
         self.assertIn("--host", embedded["cmd_argv"])
@@ -496,7 +524,7 @@ class ApiAuthAndSecurityTests(unittest.TestCase):
             token_val = client.cookies.get("llm_studio_session")
             self.assertTrue(token_val)
 
-            # Simulate live A100-80GB GPU in controller and verify auto-concurrency = 4 & served alias = qwen3.8-27b
+            # Simulate live A100-80GB GPU in controller and verify auto-concurrency = 2 & served alias = qwen4-35b-a3b
             ctrl = get_controller()
             with ctrl.lock:
                 ctrl.state["remote"]["gpu"] = {"name": "NVIDIA A100-SXM4-80GB", "mem_total_mib": 81920.0}
@@ -505,12 +533,12 @@ class ApiAuthAndSecurityTests(unittest.TestCase):
                 self.assertEqual(st.status_code, 200)
                 body = st.json()
                 self.assertEqual(body["viewer"]["email"], "admin@example.com")
-                self.assertEqual(body["config"]["served_model_name"], "qwen3.8-27b")
-                self.assertEqual(body["concurrency"]["recommended_seqs"], 4)
-                self.assertEqual(body["config"]["max_num_seqs"], 4)
+                self.assertEqual(body["config"]["served_model_name"], "qwen4-35b-a3b")
+                self.assertEqual(body["concurrency"]["recommended_seqs"], 2)
+                self.assertEqual(body["config"]["max_num_seqs"], 2)
 
                 # Cookie-authenticated mutation without Origin/Sec-Fetch-Site/X-Requested-With fails closed (403)
-                missing_csrf = client.post("/api/config", json={"served_model_name": "qwen3.8-27b"})
+                missing_csrf = client.post("/api/config", json={"served_model_name": "qwen4-35b-a3b"})
                 self.assertEqual(missing_csrf.status_code, 403)
 
                 # 5. Validation guards & DB config/audit persistence (with same-origin header)
@@ -523,7 +551,7 @@ class ApiAuthAndSecurityTests(unittest.TestCase):
 
                 upd = client.post(
                     "/api/config",
-                    json={"served_model_name": "qwen3.8-27b"},
+                    json={"served_model_name": "qwen4-35b-a3b"},
                     headers=SAME_ORIGIN_HEADERS,
                 )
                 self.assertEqual(upd.status_code, 200)

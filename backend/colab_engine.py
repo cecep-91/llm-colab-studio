@@ -126,12 +126,13 @@ GGUF_QUANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 MAX_MODEL_META_BYTES = 65536
 
 DEFAULT_EXTRA_VLLM_ARGS = (
-    "--gpu-memory-utilization 0.92 --max-num-batched-tokens 16384 "
-    "--enable-chunked-prefill --reasoning-parser qwen3 "
-    "--enable-auto-tool-choice --tool-call-parser qwen3_coder"
+    "--gpu-memory-utilization 0.90 --kv-cache-dtype auto "
+    "--enable-chunked-prefill --trust-remote-code "
+    "--reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4"
 )
 DEFAULT_EXTRA_SGLANG_ARGS = (
-    "--mem-fraction-static 0.88 --reasoning-parser auto --tool-call-parser auto"
+    "--mem-fraction-static 0.88 --trust-remote-code "
+    "--reasoning-parser qwen4 --tool-call-parser qwen4"
 )
 DEFAULT_EXTRA_LLAMA_ARGS = (
     "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999"
@@ -144,41 +145,17 @@ LOCKED_PRECISION = {
     "min_vram_gb": 75,
 }
 
-DEFAULT_MODEL = "cbert33/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-FP8-KV-Calibrated"
-DEFAULT_SERVED_NAME = "qwen3.8-27b"
+DEFAULT_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
+DEFAULT_SERVED_NAME = "qwen4-35b-a3b"
 
 CURATED_MODELS: list[dict[str, Any]] = [
     {
-        "id": "cbert33/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-FP8-KV-Calibrated",
-        "name": "Cold-Fusion 27B Heretic",
-        "badge": "Recommended",
-        "summary": "Balanced coding, deep reasoning, and security research. Calibrated FP8 KV enables 4 concurrent 262K sessions on 80GB (6 on G4 96GB).",
-        "weights": "Native FP8 · 34 GiB",
-        "gated": False,
-    },
-    {
-        "id": "Jaython/Qwen4-35B-A3B-FP8-Uncensored",
-        "name": "Qwen4 35B-A3B Heretic",
-        "badge": "Fast MoE",
-        "summary": "Multi-trial Heretic v2.0 (Trial #100, KL=0.057) on Qwen4 35B MoE (3B active params) for high-throughput coding, math, and security analysis.",
+        "id": DEFAULT_MODEL,
+        "name": "Qwen4 35B-A3B FP8",
+        "badge": "Default",
+        "summary": "Official Qwen4 35B MoE (3B active params) FP8 checkpoint for high-throughput coding, reasoning, and tool use.",
         "weights": "Native FP8 · 56 GiB",
         "gated": False,
-    },
-    {
-        "id": "NousResearch/Arete-27B",
-        "name": "Nous Arete 27B",
-        "badge": "Full SFT",
-        "summary": "1,202-step full supervised fine-tune by Nous Research removing false refusals while preserving coding and reasoning benchmarks.",
-        "weights": "BF16 -> FP8 · 34 GiB",
-        "gated": False,
-    },
-    {
-        "id": "orcarouter/Qwen3.8-27B-Uncensored-FP8",
-        "name": "OrcaRouter 27B FP8",
-        "badge": "HF Token Required",
-        "summary": "Gated FP8 27B model for unrestricted coding and cybersecurity workflows. Accept the model page on HuggingFace and set HF_TOKEN in .env.",
-        "weights": "Native FP8 · 29 GiB",
-        "gated": True,
     },
 ]
 
@@ -247,7 +224,7 @@ class ColabEngineController:
             "served_model_name": DEFAULT_SERVED_NAME,
             "max_model_len": 262144,
             "auto_concurrency": True,
-            "max_num_seqs": 4,
+            "max_num_seqs": 5,
             "enable_ram_offload": False,
             "extra_vllm_args": DEFAULT_EXTRA_VLLM_ARGS,
             "extra_sglang_args": DEFAULT_EXTRA_SGLANG_ARGS,
