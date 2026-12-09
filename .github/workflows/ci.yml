@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install dependencies and run unit tests
+        run: |
+          pip install -r backend/requirements-dev.txt && python -m unittest backend/test_app.py -v
+
+  frontend:
+    name: Frontend Typecheck, Build, Test & Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+  compose:
+    name: Docker Compose Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate standalone and Traefik Compose manifests
+        run: |
+          cp .env.example .env
+          POSTGRES_DB=llmstudio \
+          POSTGRES_USER=llmstudio \
+          POSTGRES_PASSWORD=ci-dummy-postgres-password \
+            docker compose --env-file /dev/null -f docker-compose.yml config --quiet
+          POSTGRES_DB=llmstudio \
+          POSTGRES_USER=llmstudio \
+          POSTGRES_PASSWORD=ci-dummy-postgres-password \
+          DASHBOARD_DOMAIN=dashboard.example.com \
+            docker compose --env-file /dev/null -f docker-compose.traefik.yml config --quiet
+
+  docker-build:
+    name: Container Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

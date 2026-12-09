@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from contextlib import asynccontextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
+import inspect
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
+import uuid
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
 import httpx
 from pydantic import BaseModel
-from sqlalchemy import desc, select
+from sqlalchemy import select
 
 from backend.auth import (
+    COOKIE_SECURE,
+    SESSION_LIFETIME_SECONDS,
+    SlidingWindowLimiter,
+    UserManager,
     UserRead,
     UserUpdate,
     bearer_auth_backend,
@@ -28,6 +36,9 @@ from backend.auth import (
     current_active_user,
     ensure_initial_admin,
     fastapi_users,
+    get_user_manager,
+    reset_login_account_rate_limits,
+    set_client_ip_resolver,
 )
 from backend.colab_engine import (
     MAX_MODEL_META_BYTES,
@@ -37,11 +48,18 @@ from backend.colab_engine import (
 )
 from backend.concurrency import calculate_concurrency
 from backend.db import (
-    AuditLogRow,
     RuntimeConfigRow,
     User,
     async_session_maker,
+    configure_logging,
     create_db_and_tables,
+    engine,
+    get_recent_audits,
+    invalidate_audit_cache,
+    logger,
+    prune_expired_tokens_and_audits,
+    record_audit,
+    request_id_ctx,
 )
 from backend.hf_inspector import inspect_hf_model, sanitize_model_meta
 from backend.launch_args import (
@@ -63,141 +81,140 @@ ALLOWED_ORIGINS = {
     if o.strip()
 }
 
-LOGIN_MAX_ATTEMPTS = int(os.environ.get("LOGIN_RATE_LIMIT_PER_MIN", "5"))
-LOGIN_WINDOW_SEC = 60.0
-_login_lock = threading.Lock()
-_login_buckets: dict[str, deque[float]] = {}
+MAX_CHAT_TEST_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB strict response cap
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
-OAUTH_MAX_ATTEMPTS = int(os.environ.get("OAUTH_RATE_LIMIT_PER_MIN", "10"))
-OAUTH_WINDOW_SEC = 60.0
-_oauth_rl_lock = threading.Lock()
-_oauth_rl_buckets: dict[str, deque[float]] = {}
+TRUST_PROXY_HEADERS = os.environ.get(
+    "TRUST_PROXY_HEADERS",
+    "true" if COOKIE_SECURE else "false",
+).lower() in ("1", "true", "yes")
+
+_login_limiter = SlidingWindowLimiter(int(os.environ.get("LOGIN_RATE_LIMIT_PER_MIN", "5")), 60.0)
+_password_change_limiter = SlidingWindowLimiter(
+    int(os.environ.get("PASSWORD_CHANGE_RATE_LIMIT_PER_MIN", "10")),
+    60.0,
+)
+_oauth_limiter = SlidingWindowLimiter(int(os.environ.get("OAUTH_RATE_LIMIT_PER_MIN", "10")), 60.0)
+_chat_limiter = SlidingWindowLimiter(int(os.environ.get("CHAT_TEST_RATE_LIMIT_PER_MIN", "20")), 60.0)
+_inspect_limiter = SlidingWindowLimiter(int(os.environ.get("MODEL_INSPECT_RATE_LIMIT_PER_MIN", "20")), 60.0)
+_validate_limiter = SlidingWindowLimiter(int(os.environ.get("LAUNCH_VALIDATE_RATE_LIMIT_PER_MIN", "60")), 60.0)
+_action_limiter = SlidingWindowLimiter(int(os.environ.get("ACTION_RATE_LIMIT_PER_MIN", "30")), 60.0)
+
 OAUTH_RATE_LIMITED_PATHS = (
     "/api/colab-oauth/start",
     "/api/colab-oauth/finish",
     "/api/colab-oauth/disconnect",
 )
+ACTION_RATE_LIMITED_PATHS = (
+    "/api/refresh",
+    "/api/ping",
+    "/api/deploy",
+    "/api/stop-session",
+    "/api/stop-engine",
+)
 
-CHAT_TEST_MAX_ATTEMPTS = int(os.environ.get("CHAT_TEST_RATE_LIMIT_PER_MIN", "20"))
-CHAT_TEST_WINDOW_SEC = 60.0
-_chat_rl_lock = threading.Lock()
-_chat_rl_buckets: dict[str, deque[float]] = {}
-
-MODEL_INSPECT_MAX_ATTEMPTS = int(os.environ.get("MODEL_INSPECT_RATE_LIMIT_PER_MIN", "20"))
-MODEL_INSPECT_WINDOW_SEC = 60.0
-_inspect_rl_lock = threading.Lock()
-_inspect_rl_buckets: dict[str, deque[float]] = {}
-
-LAUNCH_VALIDATE_MAX_ATTEMPTS = int(os.environ.get("LAUNCH_VALIDATE_RATE_LIMIT_PER_MIN", "60"))
-LAUNCH_VALIDATE_WINDOW_SEC = 60.0
-_validate_rl_lock = threading.Lock()
-_validate_rl_buckets: dict[str, deque[float]] = {}
+_RATE_LIMIT_RULES: tuple[tuple[tuple[str, ...], SlidingWindowLimiter, str], ...] = (
+    (("/api/auth/login", "/api/auth/bearer/login"), _login_limiter, "Too many login attempts. Please wait 60 seconds."),
+    (("/api/users/me/change-password",), _password_change_limiter, "Too many password change attempts. Please wait 60 seconds."),
+    (OAUTH_RATE_LIMITED_PATHS, _oauth_limiter, "Too many Colab OAuth requests. Please wait 60 seconds."),
+    (("/api/chat/test",), _chat_limiter, "Too many quick test chat requests. Please wait 60 seconds."),
+    (("/api/model/inspect",), _inspect_limiter, "Too many model inspection requests. Please wait 60 seconds."),
+    (("/api/launch-command/validate",), _validate_limiter, "Too many launch command validation requests. Please wait 60 seconds."),
+    (ACTION_RATE_LIMITED_PATHS, _action_limiter, "Too many runtime control requests. Please wait 60 seconds."),
+)
 
 current_superuser = fastapi_users.current_user(active=True, superuser=True)
 
 controller: ColabEngineController | None = None
+_config_write_lock: asyncio.Lock | None = None
+_inflight_actions_lock = threading.Lock()
+_inflight_actions: dict[str, Future[Any]] = {}
+
+
+def _get_config_write_lock() -> asyncio.Lock:
+    global _config_write_lock
+    if _config_write_lock is None:
+        _config_write_lock = asyncio.Lock()
+    return _config_write_lock
+
+
+_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy_ip(raw_ip: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip)
+        return any(ip_obj in net for net in _TRUSTED_PROXY_NETS)
+    except ValueError:
+        return False
+
+
+def _header_values(request: Request, header_name: str) -> list[str]:
+    getlist = getattr(request.headers, "getlist", None)
+    if callable(getlist):
+        return [str(v) for v in getlist(header_name) if v]
+    single = request.headers.get(header_name, "")
+    return [str(single)] if single else []
 
 
 def _client_ip(request: Request) -> str:
     peer = request.client.host if request.client else "unknown"
-    try:
-        ip_obj = ipaddress.ip_address(peer)
-        trusted_proxy = ip_obj.is_private or ip_obj.is_loopback
-    except ValueError:
-        trusted_proxy = False
-    if trusted_proxy:
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            return xff.split(",")[0].strip()
-        xri = request.headers.get("x-real-ip", "")
-        if xri:
-            return xri.strip()
+    if not TRUST_PROXY_HEADERS or not _is_trusted_proxy_ip(peer):
+        return peer
+    xff_values = _header_values(request, "x-forwarded-for")
+    if xff_values:
+        xff = ",".join(xff_values)
+        # Walk from the right past trusted private proxy hops; never trust client-supplied index [0].
+        for raw_hop in reversed(xff.split(",")):
+            hop = raw_hop.strip()
+            if not hop:
+                continue
+            try:
+                ip_obj = ipaddress.ip_address(hop)
+            except ValueError:
+                continue
+            if not any(ip_obj in net for net in _TRUSTED_PROXY_NETS):
+                return str(ip_obj)
     return peer
 
 
-def _allow_login_attempt(ip: str) -> bool:
-    now = time.monotonic()
-    with _login_lock:
-        q = _login_buckets.setdefault(ip, deque())
-        while q and now - q[0] > LOGIN_WINDOW_SEC:
-            q.popleft()
-        if len(q) >= LOGIN_MAX_ATTEMPTS:
-            return False
-        q.append(now)
-        return True
+set_client_ip_resolver(_client_ip)
 
 
 def reset_login_rate_limits() -> None:
-    with _login_lock:
-        _login_buckets.clear()
+    _login_limiter.reset()
+    reset_login_account_rate_limits()
 
 
-def _allow_oauth_attempt(ip: str) -> bool:
-    now = time.monotonic()
-    with _oauth_rl_lock:
-        q = _oauth_rl_buckets.setdefault(ip, deque())
-        while q and now - q[0] > OAUTH_WINDOW_SEC:
-            q.popleft()
-        if len(q) >= OAUTH_MAX_ATTEMPTS:
-            return False
-        q.append(now)
-        return True
+def reset_password_change_rate_limits() -> None:
+    _password_change_limiter.reset()
 
 
 def reset_oauth_rate_limits() -> None:
-    with _oauth_rl_lock:
-        _oauth_rl_buckets.clear()
-
-
-def _allow_chat_test_attempt(ip: str) -> bool:
-    now = time.monotonic()
-    with _chat_rl_lock:
-        q = _chat_rl_buckets.setdefault(ip, deque())
-        while q and now - q[0] > CHAT_TEST_WINDOW_SEC:
-            q.popleft()
-        if len(q) >= CHAT_TEST_MAX_ATTEMPTS:
-            return False
-        q.append(now)
-        return True
+    _oauth_limiter.reset()
 
 
 def reset_chat_test_rate_limits() -> None:
-    with _chat_rl_lock:
-        _chat_rl_buckets.clear()
-
-
-def _allow_model_inspect_attempt(ip: str) -> bool:
-    now = time.monotonic()
-    with _inspect_rl_lock:
-        q = _inspect_rl_buckets.setdefault(ip, deque())
-        while q and now - q[0] > MODEL_INSPECT_WINDOW_SEC:
-            q.popleft()
-        if len(q) >= MODEL_INSPECT_MAX_ATTEMPTS:
-            return False
-        q.append(now)
-        return True
+    _chat_limiter.reset()
 
 
 def reset_model_inspect_rate_limits() -> None:
-    with _inspect_rl_lock:
-        _inspect_rl_buckets.clear()
-
-
-def _allow_launch_validate_attempt(ip: str) -> bool:
-    now = time.monotonic()
-    with _validate_rl_lock:
-        q = _validate_rl_buckets.setdefault(ip, deque())
-        while q and now - q[0] > LAUNCH_VALIDATE_WINDOW_SEC:
-            q.popleft()
-        if len(q) >= LAUNCH_VALIDATE_MAX_ATTEMPTS:
-            return False
-        q.append(now)
-        return True
+    _inspect_limiter.reset()
 
 
 def reset_launch_validate_rate_limits() -> None:
-    with _validate_rl_lock:
-        _validate_rl_buckets.clear()
+    _validate_limiter.reset()
+
+
+def reset_action_rate_limits() -> None:
+    _action_limiter.reset()
 
 
 async def _load_db_config(ctrl: ColabEngineController) -> None:
@@ -209,10 +226,10 @@ async def _load_db_config(ctrl: ColabEngineController) -> None:
 
 
 async def _save_db_config(cfg: dict[str, Any]) -> None:
+    payload = json.dumps(cfg, allow_nan=False)
     async with async_session_maker() as session:
         res = await session.execute(select(RuntimeConfigRow).where(RuntimeConfigRow.id == 1))
         row = res.scalar_one_or_none()
-        payload = json.dumps(cfg)
         if row is None:
             session.add(RuntimeConfigRow(id=1, config_json=payload))
         else:
@@ -221,25 +238,11 @@ async def _save_db_config(cfg: dict[str, Any]) -> None:
 
 
 async def _audit(actor: str, action: str, detail: str) -> None:
-    async with async_session_maker() as session:
-        session.add(AuditLogRow(actor=actor, action=action, detail=detail[:500]))
-        await session.commit()
+    await record_audit(actor, action, detail)
 
 
 async def _recent_audits(limit: int = 15) -> list[dict[str, Any]]:
-    async with async_session_maker() as session:
-        res = await session.execute(select(AuditLogRow).order_by(desc(AuditLogRow.id)).limit(limit))
-        rows = res.scalars().all()
-        return [
-            {
-                "id": r.id,
-                "actor": r.actor,
-                "action": r.action,
-                "detail": r.detail,
-                "created_at": r.created_at.isoformat() if r.created_at else "",
-            }
-            for r in rows
-        ]
+    return await get_recent_audits(limit)
 
 
 def get_controller() -> ColabEngineController:
@@ -247,26 +250,167 @@ def get_controller() -> ColabEngineController:
     return controller
 
 
+def _get_config_snapshot(ctrl: ColabEngineController) -> dict[str, Any]:
+    getter = getattr(ctrl, "get_config_snapshot", None)
+    if callable(getter):
+        return getter()
+    with ctrl.lock:
+        cfg = dict(ctrl.config)
+        if isinstance(cfg.get("gpu_chain"), list):
+            cfg["gpu_chain"] = list(cfg["gpu_chain"])
+        return cfg
+
+
+def _get_chat_proxy_target(ctrl: ColabEngineController) -> dict[str, Any]:
+    getter = getattr(ctrl, "get_chat_proxy_target", None)
+    if callable(getter):
+        return getter()
+    with ctrl.lock:
+        tun = dict(ctrl.state.get("tunnel") or {})
+        running = bool(tun.get("running"))
+        bound_port = tun.get("port")
+        if bound_port is None and running:
+            parsed_url = urlparse(str(tun.get("local_url") or ""))
+            bound_port = parsed_url.port
+        if bound_port is None and running:
+            bound_port = int(ctrl.config.get("local_port", 8000))
+        port_int = int(bound_port) if (isinstance(bound_port, int) and not isinstance(bound_port, bool) and 1024 <= bound_port <= 65535) else None
+        return {
+            "running": running and port_int is not None,
+            "port": port_int,
+            "url": f"http://127.0.0.1:{port_int}/v1/chat/completions" if (running and port_int is not None) else None,
+            "session_name": tun.get("session_name"),
+            "served_model_name": str(ctrl.config.get("served_model_name") or "qwen3.8-27b"),
+            "api_key": str(ctrl.env_vars.get("VLLM_API_KEY") or ""),
+            "engine": str(ctrl.config.get("engine") or "vllm"),
+        }
+
+
+def _lock_is_busy(lock_obj: Any) -> bool:
+    if lock_obj is None:
+        return False
+    acquire = getattr(lock_obj, "acquire", None)
+    release = getattr(lock_obj, "release", None)
+    if not callable(acquire) or not callable(release):
+        return False
+    acquired = acquire(blocking=False)
+    if acquired:
+        release()
+        return False
+    return True
+
+
+def _submit_background_action(
+    request: Request,
+    action_key: str,
+    fn: Callable[..., Any],
+    *args: Any,
+    busy_lock: Any = None,
+    **kwargs: Any,
+) -> tuple[bool, bool]:
+    """Submit a bounded background controller action, deduplicating in-flight work.
+
+    Returns ``(started, already_running)``.
+    """
+    executor: ThreadPoolExecutor | None = getattr(request.app.state, "action_executor", None)
+
+    def _run_logged() -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            logger.exception("Background action failed", extra={"action": action_key, "error": str(exc)})
+            return None
+
+    with _inflight_actions_lock:
+        existing = _inflight_actions.get(action_key)
+        if existing is not None and not existing.done():
+            return False, True
+        if _lock_is_busy(busy_lock):
+            return False, True
+        if executor is None:
+            raise RuntimeError("Background action executor not initialized")
+        fut = executor.submit(_run_logged)
+        _inflight_actions[action_key] = fut
+        return True, False
+
+
+async def _periodic_db_prune_loop() -> None:
+    while True:
+        await asyncio.sleep(6 * 3600)
+        try:
+            await prune_expired_tokens_and_audits(SESSION_LIFETIME_SECONDS)
+        except Exception as exc:
+            logger.warning("Periodic database prune failed", extra={"error": str(exc)})
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global controller
+    global controller, _config_write_lock
+    configure_logging()
+    _config_write_lock = asyncio.Lock()
     await create_db_and_tables()
     await ensure_initial_admin()
+    try:
+        await prune_expired_tokens_and_audits(SESSION_LIFETIME_SECONDS)
+    except Exception as exc:
+        logger.warning("Startup database prune failed", extra={"error": str(exc)})
+
+    app.state.chat_http_client = httpx.AsyncClient(
+        timeout=90.0,
+        follow_redirects=False,
+        trust_env=False,
+    )
+    app.state.action_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="colab-action")
+    with _inflight_actions_lock:
+        _inflight_actions.clear()
 
     honor_auto = os.environ.get("DISABLE_AUTOSTART", "").lower() not in ("1", "true", "yes")
     controller = ColabEngineController(honor_autostart=honor_auto)
     await _load_db_config(controller)
 
     worker = None
+    prune_task = None
     if os.environ.get("DISABLE_WORKER", "").lower() not in ("1", "true", "yes"):
-        worker = threading.Thread(target=controller.worker_loop, daemon=True)
+        worker = threading.Thread(target=controller.worker_loop, daemon=True, name="colab-worker")
         worker.start()
+        prune_task = asyncio.create_task(_periodic_db_prune_loop())
     try:
         yield
     finally:
-        if controller:
-            controller.stop_event.set()
-            controller.stop_tunnel()
+        if prune_task is not None:
+            prune_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await prune_task
+
+        def _shutdown_controller_and_worker() -> None:
+            if controller is not None:
+                controller.stop_event.set()
+                controller.wake_event.set()
+                try:
+                    controller.stop_tunnel()
+                except Exception as exc:
+                    logger.warning("Error stopping SSH tunnel during shutdown", extra={"error": str(exc)})
+            if worker is not None and worker.is_alive():
+                worker.join(timeout=5.0)
+                if worker.is_alive():
+                    logger.warning("Background worker thread did not stop within 5s timeout")
+
+        await asyncio.to_thread(_shutdown_controller_and_worker)
+
+        action_executor: ThreadPoolExecutor | None = getattr(app.state, "action_executor", None)
+        if action_executor is not None:
+            action_executor.shutdown(wait=False, cancel_futures=True)
+            app.state.action_executor = None
+        with _inflight_actions_lock:
+            _inflight_actions.clear()
+
+        chat_client: httpx.AsyncClient | None = getattr(app.state, "chat_http_client", None)
+        if chat_client is not None:
+            await chat_client.aclose()
+            app.state.chat_http_client = None
+
+        invalidate_audit_cache()
+        await engine.dispose()
 
 
 app = FastAPI(
@@ -278,12 +422,56 @@ app = FastAPI(
 )
 
 
-def _with_security_headers(response: Response) -> Response:
+def _request_is_https(request: Request | None) -> bool:
+    if COOKIE_SECURE:
+        return True
+    if request is None:
+        return False
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    if not TRUST_PROXY_HEADERS or not _is_trusted_proxy_ip(peer):
+        return False
+    raw_vals = _header_values(request, "x-forwarded-proto")
+    hops = [h.strip().lower() for val in raw_vals for h in val.split(",") if h.strip()]
+    return bool(hops) and hops[-1] == "https"
+
+
+def _normalize_origin(raw: str) -> str | None:
+    parsed = urlparse((raw or "").strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    if scheme not in ("http", "https") or not netloc:
+        return None
+    return f"{scheme}://{netloc}"
+
+
+def _origin_is_allowed(raw_origin_or_referer: str, expected_origin: str) -> bool:
+    candidate = _normalize_origin(raw_origin_or_referer)
+    if not candidate:
+        return False
+    if expected_origin and candidate == expected_origin:
+        return True
+    for allowed in ALLOWED_ORIGINS:
+        norm_allowed = _normalize_origin(allowed)
+        if norm_allowed and candidate == norm_allowed:
+            return True
+    return False
+
+
+def _with_security_headers(
+    response: Response,
+    request: Request | None = None,
+    request_id: str | None = None,
+) -> Response:
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request_id:
+        response.headers["X-Request-ID"] = request_id
+    if _request_is_https(request):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self'; "
@@ -300,89 +488,119 @@ def _with_security_headers(response: Response) -> Response:
 
 @app.middleware("http")
 async def security_headers_and_csrf_middleware(request: Request, call_next):
-    # Enforce same-origin / allowed-origin check on state-mutating requests (CSRF defense-in-depth)
-    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
-        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
-        if sec_fetch_site == "cross-site":
-            return _with_security_headers(
-                JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
-            )
-        origin = request.headers.get("origin")
-        referer = request.headers.get("referer")
-        host = request.headers.get("host", "")
-        if origin:
-            parsed = urlparse(origin)
-            if (not parsed.netloc or parsed.netloc != host) and origin not in ALLOWED_ORIGINS:
-                return _with_security_headers(
-                    JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
-                )
-        elif referer:
-            parsed_ref = urlparse(referer)
-            ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
-            if (not parsed_ref.netloc or parsed_ref.netloc != host) and ref_origin not in ALLOWED_ORIGINS:
-                return _with_security_headers(
-                    JSONResponse(status_code=403, content={"detail": "Invalid referer origin"})
-                )
+    inbound_rid = (request.headers.get("x-request-id") or "").strip()
+    req_id = inbound_rid if _REQUEST_ID_RE.match(inbound_rid) else uuid.uuid4().hex[:16]
+    ctx_token = request_id_ctx.set(req_id)
+    t0 = time.monotonic()
+    path = request.url.path
+    is_api = path.startswith("/api/")
 
-    # Brute-force protection on login endpoints (default 5 attempts / 60s / client IP)
-    if request.method == "POST" and request.url.path in ("/api/auth/login", "/api/auth/bearer/login"):
-        if not _allow_login_attempt(_client_ip(request)):
-            return _with_security_headers(
-                JSONResponse(
-                    status_code=429,
-                    content={"detail": "Too many login attempts. Please wait 60 seconds."},
-                    headers={"Retry-After": "60"},
-                )
-            )
+    def _finalize(resp: Response) -> Response:
+        if is_api:
+            resp.headers.setdefault("Cache-Control", "no-store")
+        out = _with_security_headers(resp, request, request_id=req_id)
+        if is_api:
+            dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            extra = {
+                "method": request.method,
+                "path": path,
+                "status_code": out.status_code,
+                "duration_ms": dur_ms,
+                "client_ip": _client_ip(request),
+            }
+            if out.status_code >= 400:
+                logger.warning("API request rejected/failed", extra=extra)
+            elif request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                logger.info("API mutation completed", extra=extra)
+            else:
+                logger.debug("API request completed", extra=extra)
+        return out
 
-    # Dedicated rate limiting on Colab OAuth endpoints (default 10 attempts / 60s / client IP)
-    if request.method == "POST" and request.url.path in OAUTH_RATE_LIMITED_PATHS:
-        if not _allow_oauth_attempt(_client_ip(request)):
-            return _with_security_headers(
-                JSONResponse(
-                    status_code=429,
-                    content={"detail": "Too many Colab OAuth requests. Please wait 60 seconds."},
-                    headers={"Retry-After": "60"},
-                )
-            )
+    try:
+        # Enforce fail-closed, scheme-aware same-origin CSRF protection on state-mutating API requests
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and is_api:
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch_site and sec_fetch_site != "same-origin":
+                return _finalize(JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"}))
 
-    # Rate limiting on built-in Quick Test Chat endpoint (default 20 requests / 60s / client IP)
-    if request.method == "POST" and request.url.path == "/api/chat/test":
-        if not _allow_chat_test_attempt(_client_ip(request)):
-            return _with_security_headers(
-                JSONResponse(
-                    status_code=429,
-                    content={"detail": "Too many quick test chat requests. Please wait 60 seconds."},
-                    headers={"Retry-After": "60"},
-                )
-            )
+            expected_scheme = "https" if _request_is_https(request) else request.url.scheme.lower()
+            host = request.headers.get("host", "").strip().lower()
+            expected_origin = f"{expected_scheme}://{host}" if host else ""
 
-    # Rate limiting on HuggingFace model inspector endpoint (default 20 requests / 60s / client IP)
-    if request.method == "POST" and request.url.path == "/api/model/inspect":
-        if not _allow_model_inspect_attempt(_client_ip(request)):
-            return _with_security_headers(
-                JSONResponse(
-                    status_code=429,
-                    content={"detail": "Too many model inspection requests. Please wait 60 seconds."},
-                    headers={"Retry-After": "60"},
-                )
-            )
+            origin_verified = False
+            if "origin" in request.headers:
+                origin = request.headers.get("origin") or ""
+                if not _origin_is_allowed(origin, expected_origin):
+                    return _finalize(JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"}))
+                origin_verified = True
+            elif "referer" in request.headers:
+                referer = request.headers.get("referer") or ""
+                if not _origin_is_allowed(referer, expected_origin):
+                    return _finalize(JSONResponse(status_code=403, content={"detail": "Invalid referer origin"}))
+                origin_verified = True
 
-    # Rate limiting on launch command validator endpoint (default 60 requests / 60s / client IP)
-    if request.method == "POST" and request.url.path == "/api/launch-command/validate":
-        if not _allow_launch_validate_attempt(_client_ip(request)):
-            return _with_security_headers(
-                JSONResponse(
-                    status_code=429,
-                    content={"detail": "Too many launch command validation requests. Please wait 60 seconds."},
-                    headers={"Retry-After": "60"},
-                )
-            )
+            has_session_cookie = bool(request.cookies.get("llm_studio_session"))
+            auth_header = request.headers.get("authorization", "").strip()
+            is_pure_bearer = auth_header.lower().startswith("bearer ") and not has_session_cookie
+            is_login_route = path in ("/api/auth/login", "/api/auth/bearer/login")
+            if has_session_cookie and not is_pure_bearer and not is_login_route:
+                x_requested_with = request.headers.get("x-requested-with", "").strip().lower()
+                if not (
+                    origin_verified
+                    or sec_fetch_site == "same-origin"
+                    or x_requested_with == "xmlhttprequest"
+                ):
+                    return _finalize(
+                        JSONResponse(
+                            status_code=403,
+                            content={"detail": "Missing same-origin CSRF verification header"},
+                        )
+                    )
 
-    response: Response = await call_next(request)
-    if request.url.path.startswith("/api/"):
-        response.headers.setdefault("Cache-Control", "no-store")
-    return _with_security_headers(response)
+        if request.method == "POST":
+            for paths, limiter, err_msg in _RATE_LIMIT_RULES:
+                if path in paths:
+                    if not limiter.allow(_client_ip(request)):
+                        return _finalize(
+                            JSONResponse(
+                                status_code=429,
+                                content={"detail": err_msg},
+                                headers={"Retry-After": "60"},
+                            )
+                        )
+                    break
+
+        response: Response = await call_next(request)
+        return _finalize(response)
+    finally:
+        request_id_ctx.reset(ctx_token)
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@app.post("/api/users/me/change-password")
+async def api_change_password(
+    payload: ChangePasswordPayload,
+    request: Request,
+    response: Response,
+    user: User = Depends(current_active_user),
+    user_manager: UserManager = Depends(get_user_manager),
+):
+    response.headers["Cache-Control"] = "no-store"
+    revoked = await user_manager.change_password(
+        user=user,
+        current_password=payload.current_password,
+        new_password=payload.new_password,
+        request=request,
+    )
+    return {
+        "ok": True,
+        "email": user.email,
+        "revoked_sessions": revoked,
+    }
 
 
 # Established authentication & user management routers via fastapi-users (no open public /register)
@@ -399,7 +617,7 @@ async def healthz():
 @app.get("/api/state")
 async def api_state(user: User = Depends(current_active_user)):
     ctrl = get_controller()
-    snap = ctrl.snapshot()
+    snap = await asyncio.to_thread(ctrl.snapshot)
     snap["viewer"] = {"id": str(user.id), "email": user.email, "is_superuser": user.is_superuser}
     snap["audits"] = await _recent_audits(15)
     return snap
@@ -433,9 +651,9 @@ async def api_model_inspect(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
     ctrl = get_controller()
+    cfg = _get_config_snapshot(ctrl)
     with ctrl.lock:
         hf_token = str(ctrl.env_vars.get("HF_TOKEN") or "")
-        cfg = dict(ctrl.config)
         remote = ctrl.state.get("remote") or {}
         gpu = dict(remote.get("gpu") or {})
         vm = dict(remote.get("vm") or {})
@@ -513,13 +731,14 @@ async def api_launch_command_schema(
 ):
     response.headers["Cache-Control"] = "no-store"
     ctrl = get_controller()
+    cfg = _get_config_snapshot(ctrl)
     schema = get_allowed_args_schema()
     return {
         "engines": schema["engines"],
         "protected_flags": schema["protected_flags"],
         "forbidden_operators": schema["forbidden_operators"],
         "canonical_command": ctrl.get_launch_command_preview(),
-        "current_engine": ctrl.config.get("engine", "vllm"),
+        "current_engine": cfg.get("engine", "vllm"),
     }
 
 
@@ -531,15 +750,15 @@ async def api_concurrency_preview(
 ):
     response.headers["Cache-Control"] = "no-store"
     ctrl = get_controller()
-    snap = ctrl.snapshot()
-    cfg = snap["config"]
-    remote = snap["state"]["remote"] or {}
-    gpu = remote.get("gpu") or {}
-    vm = remote.get("vm") or {}
-    sessions = snap["state"]["sessions"] or []
+    cfg = _get_config_snapshot(ctrl)
+    with ctrl.lock:
+        remote = ctrl.state.get("remote") or {}
+        gpu = dict(remote.get("gpu") or {})
+        vm = dict(remote.get("vm") or {})
+        sessions = list(ctrl.state.get("sessions") or [])
 
     try:
-        engine = normalize_engine(str(payload["engine"])) if payload.get("engine") else str(cfg.get("engine") or "vllm")
+        engine_name = normalize_engine(str(payload["engine"])) if payload.get("engine") else str(cfg.get("engine") or "vllm")
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
@@ -569,18 +788,18 @@ async def api_concurrency_preview(
         model_meta = cfg.get("model_meta")
 
     hint_cfg = dict(cfg)
-    hint_cfg["engine"] = engine
+    hint_cfg["engine"] = engine_name
     gpu_mem_util, kv_cache_dtype = ctrl._extract_concurrency_hints(hint_cfg)
     if payload.get("extra_args") is not None:
         try:
-            extra_vals = extract_extra_arg_values(engine, str(payload.get("extra_args") or ""))
-            if engine == "vllm" and "--gpu-memory-utilization" in extra_vals:
+            extra_vals = extract_extra_arg_values(engine_name, str(payload.get("extra_args") or ""))
+            if engine_name == "vllm" and "--gpu-memory-utilization" in extra_vals:
                 gpu_mem_util = float(extra_vals["--gpu-memory-utilization"])
-            elif engine == "sglang" and "--mem-fraction-static" in extra_vals:
+            elif engine_name == "sglang" and "--mem-fraction-static" in extra_vals:
                 gpu_mem_util = float(extra_vals["--mem-fraction-static"])
-            if engine in ("vllm", "sglang") and "--kv-cache-dtype" in extra_vals:
+            if engine_name in ("vllm", "sglang") and "--kv-cache-dtype" in extra_vals:
                 kv_cache_dtype = str(extra_vals["--kv-cache-dtype"])
-            elif engine == "llama_cpp":
+            elif engine_name == "llama_cpp":
                 ctk = extra_vals.get("--cache-type-k")
                 ctv = extra_vals.get("--cache-type-v")
                 if ctk and ctv:
@@ -592,7 +811,10 @@ async def api_concurrency_preview(
 
     if payload.get("gpu_mem_util") is not None:
         try:
-            gpu_mem_util = max(0.50, min(0.98, float(payload["gpu_mem_util"])))
+            util_f = float(payload["gpu_mem_util"])
+            if not math.isfinite(util_f):
+                raise ValueError("gpu_mem_util must be finite")
+            gpu_mem_util = max(0.50, min(0.98, util_f))
         except (TypeError, ValueError):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid gpu_mem_util")
 
@@ -612,7 +834,9 @@ async def api_concurrency_preview(
     detected_ram_gib = vm.get("ram_total_gib")
     if payload.get("detected_ram_gib") is not None:
         try:
-            detected_ram_gib = float(payload["detected_ram_gib"])
+            ram_f = float(payload["detected_ram_gib"])
+            if math.isfinite(ram_f) and 0.0 < ram_f <= 4096.0:
+                detected_ram_gib = ram_f
         except (TypeError, ValueError):
             detected_ram_gib = vm.get("ram_total_gib")
 
@@ -630,7 +854,7 @@ async def api_concurrency_preview(
         detected_vram_mib=gpu.get("mem_total_mib") if not payload.get("gpu_tier") else None,
         gpu_chain=gpu_chain,
         gpu_mem_util=gpu_mem_util,
-        engine=engine,
+        engine=engine_name,
         model_meta=model_meta,
         gguf_quant=str(gguf_quant) if gguf_quant else None,
         kv_cache_dtype=kv_cache_dtype,
@@ -647,11 +871,13 @@ async def api_update_config(
 ):
     response.headers["Cache-Control"] = "no-store"
     ctrl = get_controller()
-    try:
-        cfg = ctrl.validate_and_update_config(payload)
-    except ValueError as ve:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
-    await _save_db_config(cfg)
+    async with _get_config_write_lock():
+        try:
+            candidate = ctrl.validate_config_patch(payload)
+        except (ValueError, TypeError) as ve:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+        await _save_db_config(candidate)
+        cfg = ctrl.commit_validated_config(candidate)
     await _audit(
         user.email,
         "update_config",
@@ -660,7 +886,7 @@ async def api_update_config(
     ctrl.log(
         f"Updated settings (engine={cfg['engine']}, alias={cfg['served_model_name']}, concurrency={cfg['max_num_seqs']})."
     )
-    snap = ctrl.snapshot()
+    snap = await asyncio.to_thread(ctrl.snapshot)
     return {
         "ok": True,
         "config": cfg,
@@ -719,55 +945,117 @@ async def api_auto(payload: TogglePayload, user: User = Depends(current_active_u
 
 
 @app.post("/api/refresh")
-async def api_refresh(user: User = Depends(current_active_user)):
+async def api_refresh(request: Request, user: User = Depends(current_active_user)):
     ctrl = get_controller()
-    threading.Thread(
-        target=ctrl.refresh_colab_status,
-        kwargs={"force_check": True},
-        daemon=True,
-    ).start()
-    return {"ok": True}
+    started, already_running = _submit_background_action(
+        request,
+        "refresh",
+        ctrl.refresh_colab_status,
+        busy_lock=getattr(ctrl, "refresh_lock", None),
+        force_check=True,
+    )
+    return {
+        "ok": True,
+        "started": started,
+        "already_running": already_running,
+        "status": "already_running" if already_running else "started",
+    }
 
 
 @app.post("/api/ping")
-async def api_ping(user: User = Depends(current_active_user)):
+async def api_ping(request: Request, user: User = Depends(current_active_user)):
     ctrl = get_controller()
-    sess = ctrl.config["session_name"]
-    threading.Thread(target=ctrl._probe_and_keepalive, args=(sess,), daemon=True).start()
-    return {"ok": True}
+    sess = str(_get_config_snapshot(ctrl)["session_name"])
+    started, already_running = _submit_background_action(
+        request,
+        "ping",
+        ctrl._probe_and_keepalive,
+        sess,
+        busy_lock=getattr(ctrl, "probe_lock", None),
+    )
+    return {
+        "ok": True,
+        "started": started,
+        "already_running": already_running,
+        "status": "already_running" if already_running else "started",
+    }
 
 
 @app.post("/api/deploy")
-async def api_deploy(payload: DeployPayload, user: User = Depends(current_active_user)):
+async def api_deploy(
+    payload: DeployPayload,
+    request: Request,
+    user: User = Depends(current_active_user),
+):
     ctrl = get_controller()
-    await _audit(user.email, "deploy_vllm", f"force={payload.force_restart}")
-    threading.Thread(target=ctrl.deploy_vllm_on_active_session, args=(payload.force_restart,), daemon=True).start()
-    return {"ok": True}
+    deploy_kwargs: dict[str, Any] = {}
+    try:
+        if "reset_failures" in inspect.signature(ctrl.deploy_vllm_on_active_session).parameters:
+            deploy_kwargs["reset_failures"] = True
+    except (TypeError, ValueError):
+        pass
+
+    started, already_running = _submit_background_action(
+        request,
+        "deploy",
+        ctrl.deploy_vllm_on_active_session,
+        payload.force_restart,
+        busy_lock=getattr(ctrl, "deploy_lock", None),
+        **deploy_kwargs,
+    )
+    if started:
+        await _audit(user.email, "deploy_vllm", f"force={payload.force_restart}")
+    return {
+        "ok": True,
+        "started": started,
+        "already_running": already_running,
+        "status": "already_running" if already_running else "started",
+    }
 
 
 @app.post("/api/stop-engine")
 async def api_stop_engine(user: User = Depends(current_active_user)):
     ctrl = get_controller()
-    await _audit(user.email, "stop_engine", str(ctrl.config["session_name"]))
+    sess_name = str(_get_config_snapshot(ctrl)["session_name"])
+    await _audit(user.email, "stop_engine", sess_name)
     return await asyncio.to_thread(ctrl.stop_remote_engine)
 
 
 @app.post("/api/stop-session")
-async def api_stop_session(payload: StopPayload, user: User = Depends(current_active_user)):
+async def api_stop_session(
+    payload: StopPayload,
+    request: Request,
+    user: User = Depends(current_active_user),
+):
     ctrl = get_controller()
     if payload.session_name and not STOP_TARGET_RE.match(payload.session_name):
         raise HTTPException(status_code=400, detail="Invalid session identifier")
-    await _audit(user.email, "stop_session", str(payload.session_name or ctrl.config["session_name"]))
-    threading.Thread(target=ctrl.stop_remote_session, args=(payload.session_name,), daemon=True).start()
-    return {"ok": True}
+    target = str(payload.session_name or _get_config_snapshot(ctrl)["session_name"])
+    started, already_running = _submit_background_action(
+        request,
+        "stop_session",
+        ctrl.stop_remote_session,
+        payload.session_name,
+        busy_lock=getattr(ctrl, "stop_lock", None),
+    )
+    if started:
+        await _audit(user.email, "stop_session", target)
+    return {
+        "ok": True,
+        "started": started,
+        "already_running": already_running,
+        "status": "already_running" if already_running else "started",
+    }
 
 
 @app.post("/api/chat/test")
 async def api_chat_test(
     payload: ChatTestPayload,
+    request: Request,
     response: Response,
     user: User = Depends(current_active_user),
 ):
+    response.headers["Cache-Control"] = "no-store"
     prompt = (payload.prompt or "").strip()
     if not (1 <= len(prompt) <= 2000):
         raise HTTPException(status_code=400, detail="prompt must be between 1 and 2000 characters")
@@ -775,16 +1063,28 @@ async def api_chat_test(
         raise HTTPException(status_code=400, detail="max_tokens must be between 16 and 1024")
 
     ctrl = get_controller()
-    with ctrl.lock:
-        local_port = int(ctrl.config.get("local_port", 8000))
-        served_model = str(ctrl.config.get("served_model_name") or "qwen3.8-27b")
-        vllm_api_key = str(ctrl.env_vars.get("VLLM_API_KEY") or "")
+    target_info = _get_chat_proxy_target(ctrl)
+    active_engine = str(target_info.get("engine") or "vllm")
+    engine_label = {"vllm": "vLLM", "sglang": "SGLang", "llama_cpp": "llama.cpp"}.get(active_engine, active_engine)
+    served_model = str(target_info.get("served_model_name") or "qwen3.8-27b")
+    vllm_api_key = str(target_info.get("api_key") or "")
+
+    raw_port = target_info.get("port")
+    bound_port: int | None = None
+    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1024 <= raw_port <= 65535:
+        bound_port = raw_port
+
+    if not target_info.get("running") or bound_port is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Local {engine_label} endpoint is unavailable. Ensure the runtime and SSH tunnel are online.",
+        )
 
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if vllm_api_key:
         headers["Authorization"] = f"Bearer {vllm_api_key}"
 
-    target_url = f"http://127.0.0.1:{local_port}/v1/chat/completions"
+    target_url = f"http://127.0.0.1:{bound_port}/v1/chat/completions"
     req_body = {
         "model": served_model,
         "messages": [{"role": "user", "content": prompt}],
@@ -792,31 +1092,63 @@ async def api_chat_test(
         "stream": False,
     }
 
-    response.headers["Cache-Control"] = "no-store"
+    shared_client: httpx.AsyncClient | None = getattr(request.app.state, "chat_http_client", None)
+    if shared_client is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Local {engine_label} proxy client is not ready.",
+        )
+
     t0 = time.monotonic()
+    buf = bytearray()
     try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            upstream = await client.post(target_url, json=req_body, headers=headers)
+        async with shared_client.stream("POST", target_url, json=req_body, headers=headers) as upstream:
+            if 300 <= upstream.status_code < 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Upstream {engine_label} returned unexpected redirect (HTTP {upstream.status_code}).",
+                )
+            if upstream.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Upstream {engine_label} returned HTTP {upstream.status_code}.",
+                )
+            cl_raw = (upstream.headers or {}).get("content-length")
+            if cl_raw is not None:
+                try:
+                    if int(cl_raw) > MAX_CHAT_TEST_RESPONSE_BYTES:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Upstream {engine_label} response exceeded 2 MiB limit.",
+                        )
+                except ValueError:
+                    pass
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > MAX_CHAT_TEST_RESPONSE_BYTES:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Upstream {engine_label} response exceeded 2 MiB limit.",
+                    )
+    except HTTPException:
+        raise
     except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="Local vLLM endpoint timed out.")
+        raise HTTPException(status_code=504, detail=f"Local {engine_label} endpoint timed out.")
     except httpx.HTTPError:
         raise HTTPException(
             status_code=503,
-            detail="Local vLLM endpoint is unavailable. Ensure the runtime and SSH tunnel are online.",
+            detail=f"Local {engine_label} endpoint is unavailable. Ensure the runtime and SSH tunnel are online.",
         )
 
     elapsed_sec = max(0.001, time.monotonic() - t0)
     latency_ms = int(elapsed_sec * 1000)
-    if upstream.status_code >= 400:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Upstream vLLM returned HTTP {upstream.status_code}.",
-        )
 
     try:
-        data = upstream.json()
+        data = json.loads(buf.decode("utf-8"))
     except Exception:
-        raise HTTPException(status_code=502, detail="Invalid JSON response from local vLLM endpoint.")
+        raise HTTPException(status_code=502, detail=f"Invalid JSON response from local {engine_label} endpoint.")
 
     choices = data.get("choices") if isinstance(data, dict) else None
     first = choices[0] if isinstance(choices, list) and choices else {}

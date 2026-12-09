@@ -9,8 +9,13 @@ Security guarantees:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
+import hashlib
 import json
 import re
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -21,6 +26,53 @@ HF_BASE_URL = "https://huggingface.co"
 MAX_API_RESPONSE_BYTES = 5 * 1024 * 1024     # 5 MiB cap for /api/models/{id}?blobs=true
 MAX_CONFIG_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB cap for config.json
 MAX_GGUF_QUANTS = 64
+HF_INSPECT_CACHE_MAX_ENTRIES = 128
+HF_INSPECT_CACHE_TTL_SECONDS = 300.0         # 5 minutes
+
+_inspect_cache_lock = threading.Lock()
+_inspect_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+
+
+def clear_hf_inspect_cache() -> None:
+    """Clear the bounded in-memory HuggingFace inspection TTL cache."""
+    with _inspect_cache_lock:
+        _inspect_cache.clear()
+
+
+def _make_cache_key(clean_id: str, clean_token: str) -> tuple[str, str]:
+    token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
+    return (clean_id, token_hash)
+
+
+def _cache_get(key: tuple[str, str]) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _inspect_cache_lock:
+        entry = _inspect_cache.get(key)
+        if entry is None:
+            return None
+        ts, payload = entry
+        if now - ts > HF_INSPECT_CACHE_TTL_SECONDS:
+            _inspect_cache.pop(key, None)
+            return None
+        _inspect_cache.move_to_end(key)
+        return copy.deepcopy(payload)
+
+
+def _cache_set(key: tuple[str, str], payload: dict[str, Any]) -> None:
+    if not payload.get("verified"):
+        return
+    now = time.monotonic()
+    snapshot = copy.deepcopy(payload)
+    with _inspect_cache_lock:
+        # Opportunistically evict expired entries before enforcing max capacity
+        if len(_inspect_cache) >= HF_INSPECT_CACHE_MAX_ENTRIES:
+            expired = [k for k, (ts, _) in _inspect_cache.items() if now - ts > HF_INSPECT_CACHE_TTL_SECONDS]
+            for k in expired:
+                _inspect_cache.pop(k, None)
+        _inspect_cache[key] = (now, snapshot)
+        _inspect_cache.move_to_end(key)
+        while len(_inspect_cache) > HF_INSPECT_CACHE_MAX_ENTRIES:
+            _inspect_cache.popitem(last=False)
 
 _SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 _LORA_GGUF_RE = re.compile(
@@ -159,31 +211,43 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
-def _parse_bounded_json(resp: Any, max_bytes: int) -> dict[str, Any] | None:
-    headers = getattr(resp, "headers", None) or {}
-    cl_raw = headers.get("content-length") if hasattr(headers, "get") else None
-    if cl_raw is not None:
-        try:
-            if int(cl_raw) > max_bytes:
-                return None
-        except (TypeError, ValueError):
-            pass
-
-    content = getattr(resp, "content", None)
-    if isinstance(content, (bytes, bytearray)) and len(content) > max_bytes:
-        return None
-
-    try:
-        data = resp.json()
-    except Exception:
-        if isinstance(content, (bytes, bytearray)):
+def _stream_bounded_json(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+    *,
+    client: httpx.Client | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    """GET a JSON object via streaming, aborting immediately if bytes exceed ``max_bytes``."""
+    stream_ctx = (
+        client.stream("GET", url, headers=headers, timeout=timeout)
+        if client is not None
+        else httpx.stream("GET", url, headers=headers, timeout=timeout, follow_redirects=False)
+    )
+    with stream_ctx as resp:
+        status_code = int(resp.status_code)
+        if status_code != 200:
+            return status_code, None
+        cl_raw = (resp.headers or {}).get("content-length")
+        if cl_raw is not None:
             try:
-                data = json.loads(content.decode("utf-8", errors="replace"))
-            except Exception:
-                return None
-        else:
-            return None
-    return data if isinstance(data, dict) else None
+                if int(cl_raw) > max_bytes:
+                    return 200, None
+            except (TypeError, ValueError):
+                pass
+        buf = bytearray()
+        for chunk in resp.iter_bytes(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return 200, None
+    try:
+        data = json.loads(buf.decode("utf-8", errors="replace"))
+    except Exception:
+        return 200, None
+    return 200, (data if isinstance(data, dict) else None)
 
 
 def _extract_sibling_size(sibling: dict[str, Any]) -> int:
@@ -557,14 +621,26 @@ def _extract_architecture_kv_params(
     return True, arch_summary, kv_params, max_pos
 
 
-def _fetch_hf_config_json(model_id: str, headers: dict[str, str], timeout: float) -> dict[str, Any] | None:
+def _fetch_hf_config_json(
+    model_id: str,
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    client: httpx.Client | None = None,
+) -> dict[str, Any] | None:
     """Best-effort bounded fetch of ``config.json`` from fixed huggingface.co origin."""
     clean_id = validate_model_id(model_id)
     url = f"{HF_BASE_URL}/{clean_id}/raw/main/config.json"
     try:
-        resp = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=False)
-        if resp.status_code == 200:
-            return _parse_bounded_json(resp, MAX_CONFIG_RESPONSE_BYTES)
+        status_code, data = _stream_bounded_json(
+            url,
+            headers,
+            timeout,
+            MAX_CONFIG_RESPONSE_BYTES,
+            client=client,
+        )
+        if status_code == 200:
+            return data
     except Exception:
         return None
     return None
@@ -648,113 +724,134 @@ def inspect_hf_model(
     if clean_token:
         headers["Authorization"] = f"Bearer {clean_token}"
 
+    cache_key = _make_cache_key(clean_id, clean_token)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     api_url = f"{HF_BASE_URL}/api/models/{clean_id}?blobs=true"
-    try:
-        resp = httpx.get(api_url, headers=headers, timeout=clamped_timeout, follow_redirects=False)
-    except httpx.TimeoutException:
-        return _base_error_result(
-            clean_id,
-            exists=False,
-            gated=False,
-            error="Timed out while contacting HuggingFace Hub. Please retry.",
+    with httpx.Client(follow_redirects=False, timeout=clamped_timeout) as http_client:
+        try:
+            status_code, api_data = _stream_bounded_json(
+                api_url,
+                headers,
+                clamped_timeout,
+                MAX_API_RESPONSE_BYTES,
+                client=http_client,
+            )
+        except httpx.TimeoutException:
+            return _base_error_result(
+                clean_id,
+                exists=False,
+                gated=False,
+                error="Timed out while contacting HuggingFace Hub. Please retry.",
+            )
+        except httpx.HTTPError:
+            return _base_error_result(
+                clean_id,
+                exists=False,
+                gated=False,
+                error="Unable to reach HuggingFace Hub.",
+            )
+
+        if status_code == 404:
+            return _base_error_result(
+                clean_id,
+                exists=False,
+                gated=False,
+                error=f"Repository '{clean_id}' was not found on HuggingFace Hub.",
+            )
+        if status_code in (401, 403):
+            return _base_error_result(
+                clean_id,
+                exists=True,
+                gated=True,
+                error=f"Repository '{clean_id}' is private or gated. Configure HF_TOKEN with access to inspect it.",
+            )
+        if status_code != 200:
+            return _base_error_result(
+                clean_id,
+                exists=False,
+                gated=False,
+                error=f"HuggingFace Hub returned HTTP {status_code}.",
+            )
+
+        if api_data is None:
+            return _base_error_result(
+                clean_id,
+                exists=True,
+                gated=False,
+                error="HuggingFace metadata response was invalid or exceeded size limits.",
+            )
+
+        warnings: list[str] = []
+        gated_raw = api_data.get("gated")
+        gated = bool(gated_raw) and str(gated_raw).lower() != "false"
+        if gated:
+            warnings.append("Repository is gated on HuggingFace; ensure HF_TOKEN has accepted access terms.")
+
+        siblings = api_data.get("siblings") if isinstance(api_data.get("siblings"), list) else []
+        gguf_quants, mmproj_files, gguf_warnings = _collect_gguf_quants(siblings)
+        warnings.extend(gguf_warnings)
+
+        has_safetensors = any(
+            isinstance(s, dict) and str(s.get("rfilename") or "").lower().endswith(".safetensors")
+            for s in siblings
+        ) or bool(api_data.get("safetensors"))
+
+        has_config_sibling = any(
+            isinstance(s, dict) and str(s.get("rfilename") or "").strip() == "config.json"
+            for s in siblings
         )
-    except httpx.HTTPError:
-        return _base_error_result(
-            clean_id,
-            exists=False,
-            gated=False,
-            error="Unable to reach HuggingFace Hub.",
-        )
 
-    if resp.status_code == 404:
-        return _base_error_result(
-            clean_id,
-            exists=False,
-            gated=False,
-            error=f"Repository '{clean_id}' was not found on HuggingFace Hub.",
-        )
-    if resp.status_code in (401, 403):
-        return _base_error_result(
-            clean_id,
-            exists=True,
-            gated=True,
-            error=f"Repository '{clean_id}' is private or gated. Configure HF_TOKEN with access to inspect it.",
-        )
-    if resp.status_code != 200:
-        return _base_error_result(
-            clean_id,
-            exists=False,
-            gated=False,
-            error=f"HuggingFace Hub returned HTTP {resp.status_code}.",
-        )
+        is_gguf = bool(gguf_quants) and (not has_safetensors or "gguf" in clean_id.lower())
+        if is_gguf:
+            fmt = "gguf"
+            recommended_engine = "llama_cpp"
+        elif has_safetensors:
+            fmt = "safetensors"
+            recommended_engine = "vllm"
+        elif gguf_quants:
+            fmt = "gguf"
+            recommended_engine = "llama_cpp"
+        else:
+            fmt = "unknown"
+            recommended_engine = "vllm"
 
-    api_data = _parse_bounded_json(resp, MAX_API_RESPONSE_BYTES)
-    if api_data is None:
-        return _base_error_result(
-            clean_id,
-            exists=True,
-            gated=False,
-            error="HuggingFace metadata response was invalid or exceeded size limits.",
-        )
+        # Best-effort fetch of config.json (from repo itself, or for GGUF repos from cardData.base_model)
+        cfg_json: dict[str, Any] = {}
+        if has_config_sibling or fmt == "safetensors":
+            fetched_cfg = _fetch_hf_config_json(
+                clean_id,
+                headers,
+                min(clamped_timeout, 8.0),
+                client=http_client,
+            )
+            if fetched_cfg:
+                cfg_json = fetched_cfg
 
-    warnings: list[str] = []
-    gated_raw = api_data.get("gated")
-    gated = bool(gated_raw) and str(gated_raw).lower() != "false"
-    if gated:
-        warnings.append("Repository is gated on HuggingFace; ensure HF_TOKEN has accepted access terms.")
-
-    siblings = api_data.get("siblings") if isinstance(api_data.get("siblings"), list) else []
-    gguf_quants, mmproj_files, gguf_warnings = _collect_gguf_quants(siblings)
-    warnings.extend(gguf_warnings)
-
-    has_safetensors = any(
-        isinstance(s, dict) and str(s.get("rfilename") or "").lower().endswith(".safetensors")
-        for s in siblings
-    ) or bool(api_data.get("safetensors"))
-
-    has_config_sibling = any(
-        isinstance(s, dict) and str(s.get("rfilename") or "").strip() == "config.json"
-        for s in siblings
-    )
-
-    is_gguf = bool(gguf_quants) and (not has_safetensors or "gguf" in clean_id.lower())
-    if is_gguf:
-        fmt = "gguf"
-        recommended_engine = "llama_cpp"
-    elif has_safetensors:
-        fmt = "safetensors"
-        recommended_engine = "vllm"
-    elif gguf_quants:
-        fmt = "gguf"
-        recommended_engine = "llama_cpp"
-    else:
-        fmt = "unknown"
-        recommended_engine = "vllm"
-
-    # Best-effort fetch of config.json (from repo itself, or for GGUF repos from cardData.base_model)
-    cfg_json: dict[str, Any] = {}
-    if has_config_sibling or fmt == "safetensors":
-        fetched_cfg = _fetch_hf_config_json(clean_id, headers, min(clamped_timeout, 8.0))
-        if fetched_cfg:
-            cfg_json = fetched_cfg
-
-    if not cfg_json and fmt == "gguf":
-        card_data = api_data.get("cardData") if isinstance(api_data.get("cardData"), dict) else {}
-        raw_base = card_data.get("base_model")
-        base_candidate: str | None = None
-        if isinstance(raw_base, str):
-            base_candidate = raw_base.strip()
-        elif isinstance(raw_base, list) and raw_base and isinstance(raw_base[0], str):
-            base_candidate = raw_base[0].strip()
-        if base_candidate:
-            try:
-                valid_base = validate_model_id(base_candidate)
-                if valid_base != clean_id:
-                    fetched_base = _fetch_hf_config_json(valid_base, headers, min(clamped_timeout, 6.0))
-                    if fetched_base:
-                        cfg_json = fetched_base
-            except ValueError:
-                pass
+        if not cfg_json and fmt == "gguf":
+            card_data = api_data.get("cardData") if isinstance(api_data.get("cardData"), dict) else {}
+            raw_base = card_data.get("base_model")
+            base_candidate: str | None = None
+            if isinstance(raw_base, str):
+                base_candidate = raw_base.strip()
+            elif isinstance(raw_base, list) and raw_base and isinstance(raw_base[0], str):
+                base_candidate = raw_base[0].strip()
+            if base_candidate:
+                try:
+                    valid_base = validate_model_id(base_candidate)
+                    if valid_base != clean_id:
+                        fetched_base = _fetch_hf_config_json(
+                            valid_base,
+                            headers,
+                            min(clamped_timeout, 6.0),
+                            client=http_client,
+                        )
+                        if fetched_base:
+                            cfg_json = fetched_base
+                except ValueError:
+                    pass
 
     if fmt == "gguf":
         selected = _select_default_gguf_quant(gguf_quants)
@@ -801,7 +898,7 @@ def inspect_hf_model(
             "Architecture KV-cache geometry (layers/heads) could not be verified from config.json."
         )
 
-    return {
+    result = {
         "verified": True,
         "exists": True,
         "gated": gated,
@@ -821,6 +918,8 @@ def inspect_hf_model(
         "warnings": warnings,
         "error": None,
     }
+    _cache_set(cache_key, result)
+    return result
 
 
 def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:

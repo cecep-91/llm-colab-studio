@@ -23,3 +23,6 @@ __pycache__/
 Thumbs.db
 *.log
 *.bak
+
+# Other agents plans
+plans

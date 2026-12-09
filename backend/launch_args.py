@@ -14,6 +14,7 @@ Only strictly allowlisted, typed flags are accepted and converted into a pure
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import re
 from typing import Any
@@ -390,7 +391,7 @@ LLAMA_CPP_FLAG_SPECS: tuple[FlagSpec, ...] = (
         min_value=2048,
         max_value=1048576,
         managed=True,
-        description="Context window size in tokens (2048 to 1048576).",
+        description="Total shared KV context pool across all parallel slots in tokens (2048 to 1048576).",
     ),
     FlagSpec(
         "--parallel",
@@ -894,6 +895,11 @@ def merge_extra_args(engine: str, base_extra_args: str, override_extra_args: str
     return " ".join(merged_argv)
 
 
+def llama_total_ctx_size(max_model_len: int, max_num_seqs: int) -> int:
+    """Compute llama-server's total shared KV context pool across all parallel slots."""
+    return min(1048576, max(2048, int(max_model_len) * max(1, int(max_num_seqs))))
+
+
 def build_canonical_launch_argv(
     engine: str,
     model: str,
@@ -984,7 +990,7 @@ def build_canonical_launch_argv(
             "--alias",
             clean_alias,
             "--ctx-size",
-            str(max_model_len),
+            str(llama_total_ctx_size(max_model_len, max_num_seqs)),
             "--parallel",
             str(max_num_seqs),
         ]
@@ -1132,16 +1138,27 @@ def parse_and_validate_full_command(
         model = str(model_val)
         gguf_file = parsed.get("--hf-file")
         served_name = parsed.get("--alias")
-        max_model_len = parsed.get("--ctx-size")
+        raw_ctx_size = parsed.get("--ctx-size")
         max_num_seqs = parsed.get("--parallel")
+        if raw_ctx_size is not None:
+            slots = max(1, int(max_num_seqs)) if max_num_seqs is not None else 1
+            per_slot_len = int(raw_ctx_size) // slots
+            if per_slot_len < 2048:
+                raise ValueError(
+                    f"--ctx-size ({raw_ctx_size}) divided by --parallel ({slots}) yields {per_slot_len} "
+                    "tokens per slot, which is below the minimum 2048."
+                )
+            max_model_len = per_slot_len
+        else:
+            max_model_len = None
 
         argv = ["llama-server", "--hf-repo", model]
         if gguf_file is not None:
             argv.extend(["--hf-file", gguf_file])
         if served_name is not None:
             argv.extend(["--alias", served_name])
-        if max_model_len is not None:
-            argv.extend(["--ctx-size", str(max_model_len)])
+        if raw_ctx_size is not None:
+            argv.extend(["--ctx-size", str(raw_ctx_size)])
         if max_num_seqs is not None:
             argv.extend(["--parallel", str(max_num_seqs)])
         argv.extend(extra_argv)
@@ -1181,6 +1198,7 @@ def _spec_to_dict(spec: FlagSpec) -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=1)
 def get_allowed_args_schema() -> dict[str, Any]:
     """Return a JSON-serializable schema of all allowlisted flags, bounds, and forbidden rules."""
     protected_sorted = sorted(ALWAYS_PROTECTED_FLAGS)

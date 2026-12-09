@@ -1,52 +1,46 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   Check,
-  Clock,
+  ChevronDown,
+  ChevronUp,
   Copy,
-  ExternalLink,
   KeyRound,
   Link2,
   Loader2,
   Power,
-  RefreshCw,
   ShieldCheck,
   Unlink,
 } from "lucide-react";
-import type { AppSnapshot, ColabSessionItem } from "../types";
-import { apiRequest } from "../lib/api";
+import type { AppSnapshot, ColabSessionItem } from "@/types";
+import { ApiError, apiRequest, UnauthorizedError } from "@/lib/api";
+import type { ToastVariant } from "@/lib/toast";
+import { useCopyFeedback } from "@/lib/useCopyFeedback";
+import { cn } from "@/lib/utils";
+import { ColabOAuthDialog } from "@/components/ColabOAuthDialog";
+import { Alert } from "@/components/ui/alert";
 import {
-  ActionTooltip,
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogTrigger,
-  Input,
-  Label,
-} from "./ui";
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty } from "@/components/ui/empty";
+import { Input, PasswordInput } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ActionTooltip } from "@/components/ui/tooltip";
 
-const GOOGLE_OAUTH_PREFIX = "https://accounts.google.com/o/oauth2/";
-
-interface OAuthStartResponse {
-  pending: boolean;
-  auth_url: string | null;
-  expires_at?: number;
-  expires_in?: number;
-  error: string | null;
-}
-
-interface OAuthFinishResponse {
-  ok: boolean;
-  email?: string;
-  auth_provider?: string;
+function auditActionVariant(action: string): "success" | "warning" | "danger" | "default" | "outline" {
+  const a = action.toLowerCase();
+  if (/disconnect|stop_|revoke|delete|fail/.test(a)) return "danger";
+  if (/oauth_start|auto|pause|guard/.test(a)) return "warning";
+  if (/oauth_finish|deploy|start|login|password/.test(a)) return "success";
+  return "default";
 }
 
 interface OAuthDisconnectResponse {
@@ -64,357 +58,14 @@ interface OAuthDisconnectConflict {
   active_assignments?: number;
 }
 
-function formatCountdown(seconds: number): string {
-  const clamped = Math.max(0, Math.floor(seconds));
-  const m = Math.floor(clamped / 60);
-  const s = clamped % 60;
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
-
-export function ColabOAuthDialog({
-  open,
-  onOpenChange,
-  connectedEmail,
-  hasActiveRuntime = false,
-  onSuccess,
-  onToast,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  connectedEmail?: string;
-  hasActiveRuntime?: boolean;
-  onSuccess: (email?: string) => void;
-  onToast: (msg: string) => void;
-}) {
-  const [starting, setStarting] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [authUrl, setAuthUrl] = useState<string | null>(null);
-  const [expiresAt, setExpiresAt] = useState<number | null>(null);
-  const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
-  const [authInput, setAuthInput] = useState("");
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [copiedUrl, setCopiedUrl] = useState(false);
-
-  // Reset transient errors/input whenever the dialog is closed.
-  useEffect(() => {
-    if (!open) {
-      setErrorMsg(null);
-      setAuthInput("");
-      setCopiedUrl(false);
-    }
-  }, [open]);
-
-  // Live 1-second TTL countdown for the active 5-minute OAuth PKCE flow.
-  useEffect(() => {
-    if (!open || !expiresAt) {
-      setSecondsLeft(null);
-      return;
-    }
-    const updateRemaining = () => {
-      const rem = Math.max(0, Math.floor(expiresAt - Date.now() / 1000));
-      setSecondsLeft(rem);
-    };
-    updateRemaining();
-    const timer = window.setInterval(updateRemaining, 1000);
-    return () => window.clearInterval(timer);
-  }, [open, expiresAt]);
-
-  const isExpired = Boolean(authUrl && secondsLeft !== null && secondsLeft <= 0);
-  const isCallbackUrl = /^https?:\/\//i.test(authInput.trim());
-
-  async function startFlow() {
-    setStarting(true);
-    setErrorMsg(null);
-    setAuthInput("");
-    setCopiedUrl(false);
-    try {
-      const res = await apiRequest<OAuthStartResponse>("/api/colab-oauth/start", {
-        method: "POST",
-      });
-      if (!res.auth_url || !res.auth_url.startsWith(GOOGLE_OAUTH_PREFIX)) {
-        throw new Error(res.error || "Server did not return a valid Google OAuth authorization URL.");
-      }
-      setAuthUrl(res.auth_url);
-      const nextExp = res.expires_at ?? Math.floor(Date.now() / 1000) + (res.expires_in ?? 300);
-      setExpiresAt(nextExp);
-      setSecondsLeft(Math.max(0, Math.floor(nextExp - Date.now() / 1000)));
-    } catch (err) {
-      setAuthUrl(null);
-      setExpiresAt(null);
-      setErrorMsg(err instanceof Error ? err.message : "Failed to start Google OAuth flow.");
-    } finally {
-      setStarting(false);
-    }
-  }
-
-  async function completeFlow(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = authInput.trim();
-    if (!trimmed || isExpired) return;
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      const res = await apiRequest<OAuthFinishResponse>("/api/colab-oauth/finish", {
-        method: "POST",
-        body: JSON.stringify({ code: trimmed }),
-      });
-      if (res.ok) {
-        setAuthInput("");
-        setAuthUrl(null);
-        setExpiresAt(null);
-        setErrorMsg(null);
-        onOpenChange(false);
-        onSuccess(res.email);
-        onToast(
-          res.email
-            ? `Connected Google Colab account (${res.email}).`
-            : "Google Colab OAuth2 credentials saved."
-        );
-      } else {
-        setErrorMsg("Google OAuth verification failed. Generate a new link and try again.");
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "OAuth code exchange failed.";
-      setErrorMsg(message);
-      if (/expired|no pending|state mismatch|consumed|invalid_grant/i.test(message)) {
-        setAuthUrl(null);
-        setExpiresAt(null);
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  function handleCopyUrl() {
-    if (!authUrl) return;
-    navigator.clipboard.writeText(authUrl);
-    setCopiedUrl(true);
-    onToast("Copied Google Sign-In URL.");
-    window.setTimeout(() => setCopiedUrl(false), 1800);
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="max-w-lg"
-        title="Connect / Switch Google Colab Account"
-        description={
-          connectedEmail
-            ? `Currently linked to ${connectedEmail}. Your existing session stays untouched until the new login succeeds.`
-            : "Authenticate with Google OAuth2 PKCE from your browser. Credentials are stored owner-only (0600) in the container keyring."
-        }
-      >
-        <div className="space-y-4">
-          {connectedEmail && hasActiveRuntime ? (
-            <div
-              role="status"
-              className="flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-300"
-            >
-              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">
-                An active Colab GPU runtime is currently running on{" "}
-                <strong className="font-medium text-foreground">{connectedEmail}</strong>. Switching Google accounts
-                will not automatically stop the current account&apos;s running GPU VM.
-              </span>
-            </div>
-          ) : null}
-
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
-            First-time Colab accounts should visit{" "}
-            <a
-              href="https://colab.research.google.com/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-mono text-foreground underline underline-offset-2 hover:opacity-80"
-            >
-              https://colab.research.google.com/
-            </a>{" "}
-            once in a browser to accept Google&apos;s Terms of Service before launching a GPU.
-          </p>
-
-          {errorMsg ? (
-            <div
-              role="alert"
-              className="flex items-start gap-2.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-600 dark:text-red-400"
-            >
-              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">{errorMsg}</span>
-            </div>
-          ) : null}
-
-          {!authUrl ? (
-            <div className="space-y-4">
-              <div className="rounded-lg border border-border bg-muted/30 p-3.5 text-xs text-muted-foreground space-y-2 leading-relaxed">
-                <div className="flex items-start gap-2.5">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card font-mono text-[11px] font-semibold text-foreground">
-                    1
-                  </span>
-                  <span>Generate a one-time PKCE sign-in link (valid for 5 minutes) and open Google Sign-In.</span>
-                </div>
-                <div className="flex items-start gap-2.5">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card font-mono text-[11px] font-semibold text-foreground">
-                    2
-                  </span>
-                  <span>
-                    After approving access, copy the verification code shown by Google or the full{" "}
-                    <code className="font-mono text-foreground">http://localhost/...</code> callback URL from your
-                    browser address bar.
-                  </span>
-                </div>
-                <div className="flex items-start gap-2.5">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card font-mono text-[11px] font-semibold text-foreground">
-                    3
-                  </span>
-                  <span>Paste it here to complete login and sync your Google Colab account immediately.</span>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2">
-                <DialogClose asChild>
-                  <Button type="button" variant="secondary" disabled={starting}>
-                    Cancel
-                  </Button>
-                </DialogClose>
-                <ActionTooltip content="Generate a fresh 5-minute OAuth2 PKCE sign-in URL for Google Colab" wrap>
-                  <Button type="button" onClick={startFlow} disabled={starting}>
-                    {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
-                    Generate Google Sign-In Link
-                  </Button>
-                </ActionTooltip>
-              </div>
-            </div>
-          ) : (
-            <form onSubmit={completeFlow} className="space-y-4">
-              {/* Step 1 */}
-              <div className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-medium text-foreground">
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card font-mono text-[11px] font-semibold">
-                      1
-                    </span>
-                    Open Google Sign-In
-                  </div>
-                  <Badge variant={isExpired ? "danger" : secondsLeft !== null && secondsLeft <= 60 ? "warning" : "outline"}>
-                    <Clock className="h-3 w-3" />
-                    {isExpired
-                      ? "Expired"
-                      : secondsLeft !== null
-                      ? `Expires in ${formatCountdown(secondsLeft)}`
-                      : "5:00 TTL"}
-                  </Badge>
-                </div>
-
-                {isExpired ? (
-                  <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2">
-                    <span>This sign-in link has expired. Generate a fresh PKCE link to continue.</span>
-                    <Button type="button" size="sm" variant="secondary" onClick={startFlow} disabled={starting}>
-                      {starting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                      New Link
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ActionTooltip content="Open Google Sign-In in a new tab to approve Colab access">
-                      <Button asChild size="sm">
-                        <a href={authUrl} target="_blank" rel="noopener noreferrer">
-                          Open Google Sign-In
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </a>
-                      </Button>
-                    </ActionTooltip>
-                    <ActionTooltip content="Copy the Google Sign-In link if you prefer opening it in another browser profile">
-                      <Button type="button" size="sm" variant="secondary" onClick={handleCopyUrl}>
-                        {copiedUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedUrl ? "Copied" : "Copy Link"}
-                      </Button>
-                    </ActionTooltip>
-                    <ActionTooltip content="Invalidate this link and create a new 5-minute PKCE sign-in URL" wrap>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={startFlow}
-                        disabled={starting || submitting}
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        Regenerate
-                      </Button>
-                    </ActionTooltip>
-                  </div>
-                )}
-              </div>
-
-              {/* Step 2 */}
-              <div className="rounded-lg border border-border bg-muted/20 px-3.5 py-2.5 text-xs text-muted-foreground leading-relaxed">
-                <div className="flex items-start gap-2">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card font-mono text-[11px] font-semibold text-foreground">
-                    2
-                  </span>
-                  <span>
-                    Choose your Google Colab account and approve permissions, then copy either the verification code
-                    displayed on the page or the full{" "}
-                    <code className="font-mono text-foreground">http://localhost/...</code> / redirect callback URL
-                    from your browser address bar.
-                  </span>
-                </div>
-              </div>
-
-              {/* Step 3 */}
-              <div className="space-y-2">
-                <div className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card font-mono text-[11px] font-semibold text-foreground">
-                    3
-                  </span>
-                  <Label htmlFor="colab-oauth-code">Paste Verification Code or Callback URL</Label>
-                </div>
-                <Input
-                  id="colab-oauth-code"
-                  required
-                  autoComplete="off"
-                  spellCheck={false}
-                  disabled={submitting || isExpired}
-                  placeholder="Paste code or full callback URL (e.g. http://localhost:...?code=...&state=...)"
-                  value={authInput}
-                  onChange={(e) => setAuthInput(e.target.value)}
-                  className="font-mono text-xs"
-                />
-                {isCallbackUrl ? (
-                  <p className="text-[11px] text-muted-foreground">
-                    Full callback URL detected. The cryptographic <code className="font-mono">state</code> nonce will
-                    be verified before exchanging tokens.
-                  </p>
-                ) : null}
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <DialogClose asChild>
-                  <Button type="button" variant="secondary" disabled={submitting}>
-                    Cancel
-                  </Button>
-                </DialogClose>
-                <ActionTooltip content="Exchange the verification code or callback URL and save Colab credentials" wrap>
-                  <Button type="submit" disabled={submitting || isExpired || !authInput.trim()}>
-                    {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                    Complete Login
-                  </Button>
-                </ActionTooltip>
-              </div>
-            </form>
-          )}
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 export function ColabSecurityTab({
   snapshot,
   onReload,
   onToast,
 }: {
   snapshot: AppSnapshot;
-  onReload: () => void;
-  onToast: (msg: string) => void;
+  onReload: () => Promise<void> | void;
+  onToast: (msg: string, variant?: ToastVariant) => void;
 }) {
   const { state, viewer, audits } = snapshot;
   const connectedEmail = state.account.email;
@@ -429,10 +80,18 @@ export function ColabSecurityTab({
   const [conflictSessions, setConflictSessions] = useState<ColabSessionItem[] | null>(null);
   const [conflictAssignments, setConflictAssignments] = useState<number | null>(null);
 
-  // Password change state via fastapi-users PATCH /api/users/me
+  // Password change state via POST /api/users/me/change-password
+  const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [pwLoading, setPwLoading] = useState(false);
+  const [expandedAuditId, setExpandedAuditId] = useState<number | null>(null);
+  const { copiedKey: copiedAuditId, copy: copyAuditWithFeedback } = useCopyFeedback<number>();
+
+  const pwTooShort = newPassword.length > 0 && newPassword.length < 10;
+  const pwMismatch = confirmPassword.length > 0 && newPassword !== confirmPassword;
+  const pwValid =
+    currentPassword.length > 0 && newPassword.length >= 10 && newPassword === confirmPassword;
 
   const activeSessions = conflictSessions ?? state.sessions;
   const activeAssignments = Math.max(
@@ -472,63 +131,56 @@ export function ColabSecurityTab({
     setDisconnectMode(mode);
     setDisconnectError(null);
     try {
-      const res = await fetch("/api/colab-oauth/disconnect", {
+      const okRes = await apiRequest<OAuthDisconnectResponse>("/api/colab-oauth/disconnect", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-        credentials: "include",
       });
-      if (res.status === 401) {
-        onReload();
-        return;
-      }
-      let data: OAuthDisconnectResponse | OAuthDisconnectConflict | null = null;
-      try {
-        data = (await res.json()) as OAuthDisconnectResponse | OAuthDisconnectConflict;
-      } catch {
-        data = null;
-      }
 
-      if (res.status === 409 && data && "code" in data && data.code === "ACTIVE_RUNTIME_RUNNING") {
-        setConflictSessions(Array.isArray(data.active_sessions) ? data.active_sessions : []);
-        setConflictAssignments(typeof data.active_assignments === "number" ? data.active_assignments : 1);
-        setDisconnectStep("choose");
-        setDisconnectError(
-          data.detail ||
-            "Active Colab GPU runtime(s) are still running and billing Compute Units. Stop them first or complete force-disconnect confirmation."
-        );
-        onReload();
-        return;
-      }
-
-      if (!res.ok) {
-        const msg =
-          data && "detail" in data && typeof data.detail === "string"
-            ? data.detail
-            : `Failed to disconnect Google Colab account (${res.status}).`;
+      if (!okRes || okRes.ok !== true) {
+        const msg = "Unexpected response from server while disconnecting Google Colab account.";
         setDisconnectError(msg);
-        onToast(msg);
-        onReload();
+        onToast(msg, "error");
+        void onReload();
         return;
       }
 
-      const okRes = data as OAuthDisconnectResponse | null;
-      if (okRes?.ok) {
-        resetDisconnectState();
-        setDisconnectOpen(false);
-        if (mode === "stop") {
-          onToast("Stopped active GPU runtime(s) and disconnected Google Colab account.");
-        } else if (mode === "force") {
-          onToast("Force-disconnected Google Colab account (active GPU runtime left billing).");
-        } else {
-          onToast("Disconnected Google Colab account.");
-        }
-        onReload();
+      resetDisconnectState();
+      setDisconnectOpen(false);
+      if (mode === "stop") {
+        onToast("Stopped active GPU runtime(s) and disconnected Google Colab account.", "warning");
+      } else if (mode === "force") {
+        onToast("Force-disconnected Google Colab account (active GPU runtime left billing).", "warning");
+      } else {
+        onToast("Disconnected Google Colab account.", "warning");
       }
+      void onReload();
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        const conflict =
+          err.data && typeof err.data === "object"
+            ? (err.data as OAuthDisconnectConflict)
+            : null;
+        if (conflict?.code === "ACTIVE_RUNTIME_RUNNING") {
+          setConflictSessions(Array.isArray(conflict.active_sessions) ? conflict.active_sessions : []);
+          setConflictAssignments(
+            typeof conflict.active_assignments === "number" ? conflict.active_assignments : 1
+          );
+          setDisconnectStep("choose");
+          setDisconnectError(
+            conflict.detail ||
+              "Active Colab GPU runtime(s) are still running and billing Compute Units. Stop them first or complete force-disconnect confirmation."
+          );
+          void onReload();
+          return;
+        }
+      }
       const msg = err instanceof Error ? err.message : "Failed to disconnect Google Colab account.";
       setDisconnectError(msg);
-      onToast(msg);
+      onToast(msg, "error");
+      void onReload();
     } finally {
       setDisconnectMode(null);
     }
@@ -536,25 +188,36 @@ export function ColabSecurityTab({
 
   async function handlePasswordUpdate(e: React.FormEvent) {
     e.preventDefault();
+    if (!currentPassword) {
+      onToast("Enter your current password.", "error");
+      return;
+    }
     if (newPassword.length < 10) {
-      onToast("Password must be at least 10 characters.");
+      onToast("Password must be at least 10 characters.", "error");
       return;
     }
     if (newPassword !== confirmPassword) {
-      onToast("Passwords do not match.");
+      onToast("Passwords do not match.", "error");
       return;
     }
     setPwLoading(true);
     try {
-      await apiRequest("/api/users/me", {
-        method: "PATCH",
-        body: JSON.stringify({ password: newPassword }),
+      await apiRequest("/api/users/me/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
       });
+      setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
-      onToast("Administrator password updated (Argon2id hash stored in PostgreSQL).");
+      onToast("Administrator password updated (Argon2id hash stored; other sessions revoked).", "success");
+      void onReload();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Password update failed");
+      if (!(err instanceof UnauthorizedError)) {
+        onToast(err instanceof Error ? err.message : "Password update failed", "error");
+      }
     } finally {
       setPwLoading(false);
     }
@@ -562,20 +225,16 @@ export function ColabSecurityTab({
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Google Colab Account (OAuth2 PKCE) */}
         <Card>
-          <CardHeader>
+          <CardHeader className="pb-3.5">
             <div className="flex items-center justify-between gap-2">
               <CardTitle>Google Colab Account</CardTitle>
               <Badge variant={connectedEmail ? "success" : "warning"}>
                 {connectedEmail ? "Connected" : "Login Required"}
               </Badge>
             </div>
-            <CardDescription>
-              Browser-driven OAuth2 PKCE login stored with <code className="font-mono">0600</code> permissions in the
-              persistent <code className="font-mono">colab_keyring</code> volume.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-2 text-xs">
@@ -630,17 +289,17 @@ export function ColabSecurityTab({
               </ActionTooltip>
 
               {connectedEmail ? (
-                <Dialog open={disconnectOpen} onOpenChange={handleDisconnectOpenChange}>
+                <AlertDialog open={disconnectOpen} onOpenChange={handleDisconnectOpenChange}>
                   <ActionTooltip content="Remove stored Google Colab OAuth credentials (warns if an active GPU is still billing)">
-                    <DialogTrigger asChild>
+                    <AlertDialogTrigger asChild>
                       <Button variant="destructive">
-                        <Unlink className="h-3.5 w-3.5" />
+                        <Unlink className="size-3.5" />
                         Disconnect
                       </Button>
-                    </DialogTrigger>
+                    </AlertDialogTrigger>
                   </ActionTooltip>
                   {hasActiveRuntime ? (
-                    <DialogContent
+                    <AlertDialogContent
                       className="max-w-lg"
                       title={
                         disconnectStep === "choose"
@@ -653,15 +312,14 @@ export function ColabSecurityTab({
                           : `You are about to remove ${connectedEmail} while leaving active Colab GPU runtime(s) running and billing.`
                       }
                     >
-                      <div className="space-y-4">
+                      <div className="flex flex-col gap-4">
                         {disconnectError ? (
-                          <div
-                            role="alert"
-                            className="flex items-start gap-2.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-600 dark:text-red-400"
-                          >
-                            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                            <span className="leading-relaxed">{disconnectError}</span>
-                          </div>
+                          <Alert variant="danger" className="px-3 py-2.5 sm:items-start">
+                            <div className="flex items-start gap-2.5">
+                              <AlertTriangle className="size-4 shrink-0 mt-0.5 text-danger" />
+                              <span className="leading-relaxed">{disconnectError}</span>
+                            </div>
+                          </Alert>
                         ) : null}
 
                         {disconnectStep === "choose" ? (
@@ -798,11 +456,11 @@ export function ColabSecurityTab({
                             </div>
 
                             <div className="flex justify-end pt-1">
-                              <DialogClose asChild>
+                              <AlertDialogCancel asChild>
                                 <Button type="button" variant="secondary" disabled={disconnecting}>
                                   Cancel
                                 </Button>
-                              </DialogClose>
+                              </AlertDialogCancel>
                             </div>
                           </>
                         ) : (
@@ -885,11 +543,11 @@ export function ColabSecurityTab({
                               </Button>
 
                               <div className="flex items-center gap-2">
-                                <DialogClose asChild>
+                                <AlertDialogCancel asChild>
                                   <Button type="button" variant="secondary" disabled={disconnecting}>
                                     Cancel
                                   </Button>
-                                </DialogClose>
+                                </AlertDialogCancel>
                                 <ActionTooltip
                                   content={
                                     canForceDisconnect
@@ -900,9 +558,9 @@ export function ColabSecurityTab({
                                 >
                                   <Button type="submit" variant="destructive" disabled={!canForceDisconnect}>
                                     {disconnectMode === "force" ? (
-                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      <Loader2 className="size-3.5 animate-spin" />
                                     ) : (
-                                      <Unlink className="h-3.5 w-3.5" />
+                                      <Unlink className="size-3.5" />
                                     )}
                                     Force Disconnect
                                   </Button>
@@ -912,42 +570,41 @@ export function ColabSecurityTab({
                           </form>
                         )}
                       </div>
-                    </DialogContent>
+                    </AlertDialogContent>
                   ) : (
-                    <DialogContent
+                    <AlertDialogContent
                       title="Disconnect Google Colab Account?"
                       description={`This removes stored OAuth2 credentials for ${connectedEmail} from the container keyring. No active Colab GPU runtimes are currently running.`}
                     >
-                      <div className="space-y-4">
+                      <div className="flex flex-col gap-4">
                         {disconnectError ? (
-                          <div
-                            role="alert"
-                            className="flex items-start gap-2.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-600 dark:text-red-400"
-                          >
-                            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                            <span className="leading-relaxed">{disconnectError}</span>
-                          </div>
+                          <Alert variant="danger" className="px-3 py-2.5 sm:items-start">
+                            <div className="flex items-start gap-2.5">
+                              <AlertTriangle className="size-4 shrink-0 mt-0.5 text-danger" />
+                              <span className="leading-relaxed">{disconnectError}</span>
+                            </div>
+                          </Alert>
                         ) : null}
-                        <div className="flex justify-end gap-2 pt-1">
-                          <DialogClose asChild>
+                        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end pt-1">
+                          <AlertDialogCancel asChild>
                             <Button type="button" variant="secondary" disabled={disconnecting}>
                               Cancel
                             </Button>
-                          </DialogClose>
+                          </AlertDialogCancel>
                           <Button
                             type="button"
                             variant="destructive"
                             onClick={() => void submitDisconnect({}, "idle")}
                             disabled={disconnecting}
                           >
-                            {disconnectMode === "idle" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                            {disconnectMode === "idle" ? <Loader2 className="size-3.5 animate-spin" /> : null}
                             Disconnect Account
                           </Button>
                         </div>
                       </div>
-                    </DialogContent>
+                    </AlertDialogContent>
                   )}
-                </Dialog>
+                </AlertDialog>
               ) : null}
             </div>
 
@@ -956,7 +613,7 @@ export function ColabSecurityTab({
               onOpenChange={setOauthOpen}
               connectedEmail={connectedEmail}
               hasActiveRuntime={state.sessions.length > 0 || state.usage.active_assignments > 0}
-              onSuccess={() => onReload()}
+              onSuccess={() => void onReload()}
               onToast={onToast}
             />
           </CardContent>
@@ -964,48 +621,84 @@ export function ColabSecurityTab({
 
         {/* Dashboard Admin Account (fastapi-users + PostgreSQL) */}
         <Card>
-          <CardHeader>
-            <div className="flex items-center justify-between gap-2">
+          <CardHeader className="pb-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle>Administrator Credentials</CardTitle>
-              <Badge variant="outline">
-                <ShieldCheck className="h-3.5 w-3.5" />
-                fastapi-users · Argon2id
+              <Badge variant="outline" className="font-mono text-[11px] max-w-full truncate">
+                <ShieldCheck className="size-3 shrink-0" />
+                <span className="truncate">{viewer.email}</span>
               </Badge>
             </div>
-            <CardDescription>
-              Signed in as <strong className="text-foreground">{viewer.email}</strong>. Rotate your password anytime.
-            </CardDescription>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handlePasswordUpdate} className="space-y-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="new-pw">New Password (min. 10 characters)</Label>
-                <Input
+            <form onSubmit={handlePasswordUpdate} className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="current-pw">Current Password</Label>
+                <PasswordInput
+                  id="current-pw"
+                  autoComplete="current-password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Enter current password"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="new-pw">New Password</Label>
+                  <span
+                    className={cn(
+                      "font-mono text-[11px]",
+                      newPassword.length >= 10
+                        ? "text-success"
+                        : pwTooShort
+                        ? "text-warning"
+                        : "text-muted-foreground"
+                    )}
+                  >
+                    {newPassword.length}/10+ chars
+                  </span>
+                </div>
+                <PasswordInput
                   id="new-pw"
-                  type="password"
                   autoComplete="new-password"
+                  aria-invalid={pwTooShort}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="••••••••••••"
+                  placeholder="At least 10 characters"
                 />
               </div>
-              <div className="space-y-1.5">
+              <div className="flex flex-col gap-1.5">
                 <Label htmlFor="confirm-pw">Confirm New Password</Label>
-                <Input
+                <PasswordInput
                   id="confirm-pw"
-                  type="password"
                   autoComplete="new-password"
+                  aria-invalid={pwMismatch}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="••••••••••••"
+                  placeholder="Re-enter new password"
                 />
+                {pwMismatch ? (
+                  <p className="text-[11px] text-danger">Passwords do not match.</p>
+                ) : pwValid ? (
+                  <p className="text-[11px] text-success">Passwords match and meet minimum length.</p>
+                ) : null}
               </div>
-              <ActionTooltip content="Save your new dashboard admin password (Argon2id hashed in PostgreSQL)" wrap>
-                <Button type="submit" variant="secondary" disabled={pwLoading || !newPassword}>
-                  <KeyRound className="h-3.5 w-3.5" />
-                  Update Password
-                </Button>
-              </ActionTooltip>
+              <div className="pt-0.5">
+                <ActionTooltip
+                  content={
+                    pwValid
+                      ? "Save your new dashboard admin password (Argon2id hashed in PostgreSQL; revokes other sessions)"
+                      : "Enter your current password and matching new passwords of at least 10 characters"
+                  }
+                  wrap
+                >
+                  <Button type="submit" variant="secondary" disabled={pwLoading || !pwValid}>
+                    {pwLoading ? <Loader2 className="size-3.5 animate-spin" /> : <KeyRound className="size-3.5" />}
+                    Update Password
+                  </Button>
+                </ActionTooltip>
+              </div>
             </form>
           </CardContent>
         </Card>
@@ -1013,44 +706,159 @@ export function ColabSecurityTab({
 
       {/* PostgreSQL Security Audit Log */}
       <Card>
-        <CardHeader>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3.5">
           <CardTitle>PostgreSQL Audit Trail</CardTitle>
-          <CardDescription>Immutable record of configuration &amp; runtime mutations stored in PostgreSQL 17.</CardDescription>
+          <Badge variant="outline" className="font-mono text-[10px]">
+            PostgreSQL 17 · Immutable
+          </Badge>
         </CardHeader>
         <CardContent>
           {audits.length === 0 ? (
-            <div className="text-xs text-muted-foreground py-4">No administrative actions logged yet.</div>
+            <Empty
+              icon={ShieldCheck}
+              title="No administrative actions logged yet"
+              description="OAuth logins, configuration updates, deployments, and runtime stop events are recorded automatically."
+            />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-border text-muted-foreground">
-                    <th className="pb-2 font-medium">Timestamp (UTC)</th>
-                    <th className="pb-2 font-medium">Actor</th>
-                    <th className="pb-2 font-medium">Action</th>
-                    <th className="pb-2 font-medium">Detail</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/60">
-                  {audits.map((row) => (
-                    <tr key={row.id}>
-                      <td className="py-2 pr-3 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-                        {row.created_at.replace("T", " ").slice(0, 19)}
-                      </td>
-                      <td className="py-2 pr-3 whitespace-nowrap">{row.actor}</td>
-                      <td className="py-2 pr-3">
-                        <Badge variant="outline" className="font-mono text-[11px]">
+            <>
+              {/* Mobile (<sm): Stacked audit cards (zero sliced badges or hidden details) */}
+              <div className="flex flex-col gap-2.5 sm:hidden">
+                {audits.map((row) => {
+                  const isExpanded = expandedAuditId === row.id;
+                  const ts = row.created_at.replace("T", " ").slice(0, 19);
+                  return (
+                    <div
+                      key={row.id}
+                      className="rounded-lg border border-border bg-muted/20 p-3 flex flex-col gap-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Badge variant={auditActionVariant(row.action)} className="font-mono text-[11px]">
                           {row.action}
                         </Badge>
-                      </td>
-                      <td className="py-2 font-mono text-[11px] text-muted-foreground truncate max-w-md">
-                        {row.detail}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                        <span className="font-mono text-[10px] text-muted-foreground">{ts}</span>
+                      </div>
+                      <div className="text-[11px] font-medium text-foreground truncate">{row.actor}</div>
+                      {row.detail ? (
+                        <div className="flex flex-col gap-1.5">
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={() => setExpandedAuditId(isExpanded ? null : row.id)}
+                            className="flex items-start justify-between gap-2 text-left font-mono text-[11px] text-muted-foreground cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+                          >
+                            <span className={cn(isExpanded ? "break-all whitespace-pre-wrap text-foreground" : "truncate")}>
+                              {row.detail}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronUp className="size-3.5 shrink-0 mt-0.5" />
+                            ) : (
+                              <ChevronDown className="size-3.5 shrink-0 mt-0.5" />
+                            )}
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Tablet & Desktop (sm+): Semantic Table with expandable detail rows */}
+              <div className="hidden sm:block">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead>Timestamp (UTC)</TableHead>
+                      <TableHead>Actor</TableHead>
+                      <TableHead>Action</TableHead>
+                      <TableHead className="w-full">Detail</TableHead>
+                      <TableHead className="w-8 pr-0">
+                        <span className="sr-only">Expand</span>
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {audits.map((row) => {
+                      const isExpanded = expandedAuditId === row.id;
+                      const ts = row.created_at.replace("T", " ").slice(0, 19);
+                      return (
+                        <React.Fragment key={row.id}>
+                          <TableRow
+                            className="cursor-pointer"
+                            onClick={() => setExpandedAuditId(isExpanded ? null : row.id)}
+                          >
+                            <TableCell className="font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                              {ts}
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap">{row.actor}</TableCell>
+                            <TableCell className="whitespace-nowrap">
+                              <Badge variant={auditActionVariant(row.action)} className="font-mono text-[11px]">
+                                {row.action}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="font-mono text-[11px] text-muted-foreground max-w-md truncate">
+                              {row.detail || "-"}
+                            </TableCell>
+                            <TableCell className="pr-0 text-right">
+                              <button
+                                type="button"
+                                aria-label={isExpanded ? "Collapse audit detail" : "Expand audit detail"}
+                                aria-expanded={isExpanded}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedAuditId(isExpanded ? null : row.id);
+                                }}
+                                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              >
+                                {isExpanded ? (
+                                  <ChevronUp className="size-3.5" />
+                                ) : (
+                                  <ChevronDown className="size-3.5" />
+                                )}
+                              </button>
+                            </TableCell>
+                          </TableRow>
+                          {isExpanded ? (
+                            <TableRow className="bg-muted/25 hover:bg-muted/25">
+                              <TableCell colSpan={5} className="px-3 py-2.5">
+                                <div className="flex items-start justify-between gap-3">
+                                  <code className="font-mono text-[11px] text-foreground break-all whitespace-pre-wrap leading-relaxed">
+                                    {row.detail || "(no detail payload)"}
+                                  </code>
+                                  {row.detail ? (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      className="shrink-0 h-7 px-2.5 text-[11px]"
+                                      onClick={async (e) => {
+                                        e.stopPropagation();
+                                        const ok = await copyAuditWithFeedback(row.id, row.detail);
+                                        if (ok) {
+                                          onToast("Copied audit entry detail", "success");
+                                        } else {
+                                          onToast("Could not copy audit entry detail.", "error");
+                                        }
+                                      }}
+                                    >
+                                      {copiedAuditId === row.id ? (
+                                        <Check className="size-3 text-success" />
+                                      ) : (
+                                        <Copy className="size-3" />
+                                      )}
+                                      {copiedAuditId === row.id ? "Copied" : "Copy"}
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          ) : null}
+                        </React.Fragment>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            </>
           )}
         </CardContent>
       </Card>

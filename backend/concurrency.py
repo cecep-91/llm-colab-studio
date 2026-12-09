@@ -182,6 +182,8 @@ def _resolve_kv_bytes_and_label(
         return 2.0, "F16 KV (16-bit)"
 
     # vllm or sglang
+    if raw == "nvfp4":
+        return 0.5, "NVFP4 KV (4-bit)"
     if raw in ("fp8", "fp8_e4m3", "fp8_e5m2"):
         return 1.0, f"FP8 KV ({raw})"
     if raw in ("bf16", "bfloat16", "f16", "float16"):

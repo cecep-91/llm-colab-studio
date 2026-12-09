@@ -1,13 +1,28 @@
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
     restart: unless-stopped
+    read_only: true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    tmpfs:
+      - /run/postgresql:noexec,nosuid,size=16m
+      - /tmp:noexec,nosuid,size=64m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -23,6 +38,10 @@ services:
     build: .
     container_name: ${CONTAINER_NAME:-colab-dashboard}
     restart: unless-stopped
+    read_only: true
+    mem_limit: 768m
+    cpus: 2.0
+    pids_limit: 256
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,13 +49,26 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    command:
+      - uvicorn
+      - backend.app:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8787"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "${FORWARDED_ALLOW_IPS:-172.16.0.0/12,10.0.0.0/8,127.0.0.1}"
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
       APP_ENV: production
       COOKIE_SECURE: "true"
-      TUNNEL_BIND_HOSTS: 0.0.0.0
+      TRUST_PROXY_HEADERS: "true"
+      TUNNEL_BIND_HOSTS: ${TUNNEL_BIND_HOSTS:-127.0.0.1}
       ALLOWED_ORIGINS: https://${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env}
     volumes:
       - colab_config:/home/appuser/.config/colab-cli

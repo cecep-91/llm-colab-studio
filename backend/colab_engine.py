@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-import base64
+from collections import deque
 import contextlib
-from dataclasses import dataclass
 import datetime
-import hashlib
-import hmac
-from importlib import resources
+import ipaddress
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import urlencode, urlparse
 
 from google.oauth2.credentials import Credentials
 import httpx
@@ -28,6 +28,43 @@ import keyring
 from keyring.errors import PasswordDeleteError
 from keyrings.alt.file import PlaintextKeyring
 
+from backend.colab_keyring import EncryptedFileKeyring
+from backend.colab_oauth import (
+    COLAB_KEYRING_SERVICE,
+    COLAB_KEYRING_USERNAME,
+    COLAB_PUBLIC_SCOPES,
+    COLAB_REMOTE_REDIRECT_URI,
+    GOOGLE_AUTH_URL_PREFIX,
+    GOOGLE_REVOKE_URL,
+    GOOGLE_TOKEN_URI_PREFIXES,
+    GOOGLE_TOKENINFO_URL,
+    GOOGLE_USERINFO_URL,
+    OAUTH_CODE_RE,
+    OAUTH_ERROR_CODE_RE,
+    OAUTH_FLOW_TTL_SECONDS,
+    ColabDisconnectBlockedError,
+    _PendingOAuthFlow,
+    _pkce_code_challenge,
+    load_colab_oauth_client_config,
+    parse_oauth_callback_input,
+)
+from backend.colab_parsers import (
+    ALL_COLAB_GPUS,
+    ALLOWED_GPUS,
+    COLAB_ESTIMATED_CU_PER_HR,
+    COLAB_REGION_MAP,
+    _GENERIC_503_CAPACITY_RE,
+    _is_tos_error,
+    _parse_xssi_json,
+    _resolve_tier_for_cu_rate,
+    load_dotenv_file,
+    parse_colab_gpu_eligibility,
+    parse_colab_region,
+    parse_sessions_output,
+    parse_usage_output,
+    parse_whoami_output,
+    strip_ansi,
+)
 from backend.concurrency import GPU_TOTAL_VRAM_GIB, calculate_concurrency
 from backend.hf_inspector import inspect_hf_model, sanitize_model_meta
 from backend.launch_args import (
@@ -45,236 +82,47 @@ from backend.launch_args import (
     validate_model_id,
     validate_served_model_name,
 )
-
-try:
-    from colab_cli.auth import (
-        KEYRING_SERVICE_NAME as COLAB_KEYRING_SERVICE,
-        KEYRING_USERNAME as COLAB_KEYRING_USERNAME,
-        PUBLIC_SCOPES as COLAB_PUBLIC_SCOPES,
-        REMOTE_REDIRECT_URI as COLAB_REMOTE_REDIRECT_URI,
-    )
-except Exception:
-    COLAB_KEYRING_SERVICE = "google-colab-cli"
-    COLAB_KEYRING_USERNAME = "oauth_token"
-    COLAB_REMOTE_REDIRECT_URI = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
-    COLAB_PUBLIC_SCOPES = [
-        "openid",
-        "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/colaboratory",
-        "https://www.googleapis.com/auth/drive.file",
-    ]
-
-GOOGLE_AUTH_URL_PREFIX = "https://accounts.google.com/o/oauth2/"
-GOOGLE_TOKEN_URI_PREFIXES = (
-    "https://oauth2.googleapis.com/",
-    "https://accounts.google.com/o/oauth2/",
-)
-GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
-GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
-OAUTH_FLOW_TTL_SECONDS = 300
-OAUTH_CODE_RE = re.compile(r"^[A-Za-z0-9/._~%+=:-]{4,1024}$")
-OAUTH_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_GENERIC_503_CAPACITY_RE = re.compile(
-    r"\bhttp\s+503\b|otherwise,\s*capacity|temporarily\s+unavailable|if\s+this\s+is\s+a\s+newly\s+entitled",
-    re.I,
-)
-_TOS_ERROR_PATTERNS = (
-    re.compile(r"terms\s+of\s+service", re.I),
-    re.compile(r"accept.{0,40}terms", re.I),
-    re.compile(r"\bfailed_precondition\b", re.I),
-    re.compile(r"\bprecondition\s+failed\b", re.I),
-    re.compile(r"\btos\b|tos_not_accepted|tos_required", re.I),
+from backend.remote_scripts import (
+    LLAMA_CPP_PINNED_COMMIT,
+    LLAMA_CPP_PINNED_TAG,
+    SGLANG_QWEN4_PR_COMMIT,
+    build_remote_llama_launch_code,
+    build_remote_probe_code,
+    build_remote_sglang_launch_code,
+    build_remote_ssh_host_key_probe_code,
+    build_remote_stop_engine_code,
+    build_remote_vllm_launch_code,
 )
 
-
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-
-
-def strip_ansi(text: str) -> str:
-    """Remove terminal ANSI color/cursor escape sequences from CLI output."""
-    if not text:
-        return ""
-    return _ANSI_ESCAPE_RE.sub("", text)
-
-
-def _is_tos_error(text: str) -> bool:
-    """Return True only for definite Terms of Service / precondition rejections, never generic HTTP 503 capacity hints."""
-    if not text or _GENERIC_503_CAPACITY_RE.search(text):
-        return False
-    return any(pat.search(text) for pat in _TOS_ERROR_PATTERNS)
-
-
-@dataclass(slots=True)
-class _PendingOAuthFlow:
-    state: str
-    code_verifier: str
-    redirect_uri: str
-    client_id: str
-    client_secret: str
-    token_uri: str
-    scopes: list[str]
-    created_at: float
-    expires_at: float
-    expires_mono: float
-
-
-class ColabDisconnectBlockedError(Exception):
-    """Raised when disconnecting Colab is blocked or cannot safely verify active runtimes stopped."""
-
-    def __init__(
-        self,
-        detail: str,
-        *,
-        code: str = "ACTIVE_RUNTIME_RUNNING",
-        active_sessions: list[dict[str, str]] | None = None,
-        active_assignments: int = 0,
-        status_code: int = 409,
-    ) -> None:
-        super().__init__(detail)
-        self.detail = detail
-        self.code = code
-        self.active_sessions = list(active_sessions or [])
-        self.active_assignments = int(active_assignments)
-        self.status_code = int(status_code)
-
-
-def _pkce_code_challenge(code_verifier: str) -> str:
-    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
-def load_colab_oauth_client_config(config_path: str | None = None) -> dict[str, Any]:
-    """Load colab_cli's OAuth client configuration without hardcoding secrets."""
-    cfg_path = (
-        config_path
-        or os.environ.get("COLAB_CLIENT_OAUTH_CONFIG")
-        or os.path.expanduser("~/.colab-cli-oauth-config.json")
-    )
-    raw_cfg: dict[str, Any] | None = None
-    if cfg_path and os.path.isfile(cfg_path):
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            raw_cfg = json.load(fh)
-    else:
-        config_resource = resources.files("colab_cli").joinpath("oauth_config.json")
-        if config_resource.is_file():
-            raw_cfg = json.loads(config_resource.read_text(encoding="utf-8"))
-
-    if not isinstance(raw_cfg, dict):
-        raise ValueError("Unable to load Google Colab OAuth client configuration.")
-
-    section = raw_cfg.get("installed") or raw_cfg.get("web")
-    if not isinstance(section, dict):
-        raise ValueError("Invalid OAuth client configuration structure.")
-
-    client_id = str(section.get("client_id") or "").strip()
-    client_secret = str(section.get("client_secret") or "").strip()
-    auth_uri = str(section.get("auth_uri") or "https://accounts.google.com/o/oauth2/auth").strip()
-    token_uri = str(section.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
-    redirect_uris = section.get("redirect_uris") or ["http://localhost"]
-
-    if not client_id:
-        raise ValueError("OAuth client configuration is missing client_id.")
-    if not auth_uri.startswith(GOOGLE_AUTH_URL_PREFIX):
-        raise ValueError("OAuth auth_uri must start with https://accounts.google.com/o/oauth2/.")
-    if not token_uri.startswith(GOOGLE_TOKEN_URI_PREFIXES):
-        raise ValueError("OAuth token_uri must be an official Google HTTPS endpoint.")
-
-    # Match colab_cli's remote copy-paste redirect URI for Google's bundled Cloud SDK client;
-    # fall back to the client's registered localhost redirect URI for custom OAuth clients.
-    if client_id.startswith("764086051850-"):
-        redirect_uri = COLAB_REMOTE_REDIRECT_URI
-        token_usage = "remote"
-    else:
-        redirect_uri = str(redirect_uris[0]).strip() if redirect_uris else "http://localhost"
-        token_usage = ""
-
-    return {
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "auth_uri": auth_uri,
-        "token_uri": token_uri,
-        "redirect_uri": redirect_uri,
-        "token_usage": token_usage,
-        "scopes": list(COLAB_PUBLIC_SCOPES),
-    }
-
-
-def parse_oauth_callback_input(
-    raw_input: str,
-    expected_state: str,
-    allowed_redirect_uri: str | None = None,
-) -> str:
-    """Extract authorization code from either a raw code or a full redirect callback URL.
-
-    If a callback URL (or query string) includes a `state` parameter, verifies it matches
-    `expected_state` using constant-time `hmac.compare_digest`.
-    """
-    cleaned = (raw_input or "").strip()
-    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
-        cleaned = cleaned[1:-1].strip()
-    if not cleaned:
-        raise ValueError("Authorization code or callback URL is required.")
-    if len(cleaned) > 4096:
-        raise ValueError("Authorization input is too long.")
-    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
-        raise ValueError("Authorization input must be a single-line code or callback URL.")
-
-    is_url = "://" in cleaned
-    is_query_like = not is_url and (
-        cleaned.startswith("?") or bool(re.search(r"(?:^|[?&])(?:code|state|error)=", cleaned))
-    )
-
-    if is_url or is_query_like:
-        if is_url:
-            parsed = urlparse(cleaned)
-            if parsed.scheme not in ("http", "https"):
-                raise ValueError("Callback URL must use http:// or https://.")
-            hostname = (parsed.hostname or "").lower()
-            allowed_hosts = {"localhost", "127.0.0.1", "::1", "sdk.cloud.google.com"}
-            if allowed_redirect_uri:
-                redir_host = (urlparse(allowed_redirect_uri).hostname or "").lower()
-                if redir_host:
-                    allowed_hosts.add(redir_host)
-            if hostname not in allowed_hosts:
-                raise ValueError("Callback URL host is not a recognized OAuth redirect target.")
-            query_str = parsed.query
-        else:
-            query_str = cleaned.lstrip("?")
-
-        params = parse_qs(query_str, keep_blank_values=True)
-        if "error" in params:
-            raise ValueError("Google authorization was declined or returned an error.")
-
-        if "state" in params:
-            provided_state = (params["state"][0] if params["state"] else "").strip()
-            if not provided_state or not hmac.compare_digest(provided_state, expected_state):
-                raise ValueError("OAuth state mismatch. Please start a new Google sign-in flow.")
-
-        code_vals = params.get("code")
-        code = (code_vals[0] if code_vals else "").strip()
-        if not code:
-            raise ValueError("Callback URL does not contain a valid authorization code.")
-    else:
-        code = unquote(cleaned) if ("%2f" in cleaned.lower()) else cleaned
-
-    if not OAUTH_CODE_RE.match(code):
-        raise ValueError("Invalid Google authorization code format.")
-    return code
+logger = logging.getLogger("colab_dashboard.engine")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATE_DIR = Path(os.environ.get("STATE_DIR", str(BASE_DIR / ".state")))
 ENV_PATH = Path(os.environ.get("ENV_FILE_PATH", str(BASE_DIR / ".env")))
 COLAB_BIN = os.environ.get("COLAB_BIN") or shutil.which("colab") or str(Path.home() / ".local/bin/colab")
 
+_SUBPROCESS_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "PYTHON_KEYRING_BACKEND",
+    "KEYRING_ENCRYPTION_KEY",
+    "COLAB_AUTH",
+    "COLAB_CLIENT_OAUTH_CONFIG",
+    "SSL_CERT_FILE",
+    "TERM",
+    "PYTHONPATH",
+)
+_SSH_HOST_KEY_RE = re.compile(
+    r"^(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa)\s+([A-Za-z0-9+/=]{20,2048})$"
+)
+
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 STOP_TARGET_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 SERVED_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 GGUF_QUANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
-ALLOWED_GPUS = ("G4", "H100", "A100")
-ALL_COLAB_GPUS = ("G4", "H100", "A100", "L4", "T4")
 MAX_MODEL_META_BYTES = 65536
 
 DEFAULT_EXTRA_VLLM_ARGS = (
@@ -335,382 +183,6 @@ CURATED_MODELS: list[dict[str, Any]] = [
 ]
 
 
-def load_dotenv_file(path: Path = ENV_PATH) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.exists():
-        return values
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k, v = k.strip(), v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        values[k] = v
-    return values
-
-
-def normalize_domain(raw: str) -> str:
-    d = re.sub(r"^https?://", "", raw.strip(), flags=re.I)
-    return d.strip("/").strip()
-
-
-COLAB_ESTIMATED_CU_PER_HR: dict[str, float] = {
-    "T4": 1.96,
-    "L4": 2.73,
-    "G4": 9.0,
-    "A100": 13.10,
-    "H100": 18.0,
-}
-
-
-def _resolve_tier_for_cu_rate(hardware: str | None) -> str | None:
-    text = (hardware or "").upper()
-    for tier in ("H100", "G4", "A100", "L4", "T4"):
-        if tier in text:
-            return tier
-    return None
-
-
-def parse_usage_output(text: str) -> dict[str, Any]:
-    bal = re.search(r"Current balance:\s*([0-9.]+)", text)
-    rate = re.search(r"Usage rate:\s*([0-9.]+)", text)
-    cnt = re.search(r"Active assignments:\s*(\d+)", text)
-    balance = float(bal.group(1)) if bal else None
-    usage_rate = float(rate.group(1)) if rate else None
-    hours_left = round(balance / usage_rate, 2) if (balance is not None and usage_rate and usage_rate > 0) else None
-    return {
-        "balance_cu": balance,
-        "usage_rate_hr": usage_rate,
-        "active_assignments": int(cnt.group(1)) if cnt else 0,
-        "estimated_hours_left": hours_left,
-        "rate_estimated": False,
-    }
-
-
-COLAB_REGION_MAP: tuple[tuple[str, str], ...] = (
-    ("euw4", "Europe West 4 (NL)"),
-    ("euw1", "Europe West 1 (BE)"),
-    ("euw2", "Europe West 2 (UK)"),
-    ("euw3", "Europe West 3 (DE)"),
-    ("usc1", "US Central 1 (IA)"),
-    ("use1", "US East 1 (SC)"),
-    ("use4", "US East 4 (VA)"),
-    ("usw1", "US West 1 (OR)"),
-    ("usw4", "US West 4 (NV)"),
-    ("ase1", "Asia SE 1 (SG)"),
-    ("ane1", "Asia NE 1 (JP)"),
-    ("as1", "Asia South 1 (IN)"),
-)
-
-
-def parse_colab_region(endpoint: str) -> str | None:
-    """Decode GCP datacenter region from a Google Colab runtime endpoint identifier."""
-    ep = (endpoint or "").strip().lower()
-    if not ep:
-        return None
-    tokens = [t for t in re.split(r"[-_/.]+", ep) if t]
-    for code, label in COLAB_REGION_MAP:
-        for tok in tokens:
-            if tok == code or re.match(rf"^{re.escape(code)}[a-z]\d*$", tok):
-                return label
-    return None
-
-
-def parse_sessions_output(text: str) -> list[dict[str, str]]:
-    by_endpoint: dict[str, dict[str, str]] = {}
-    ordered_keys: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("[") or line.startswith("[colab]"):
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        m = re.match(r"^\[([^\]]+)\]\s+(\S+)$", parts[0])
-        if not m:
-            continue
-        item: dict[str, str] = {"name": m.group(1), "endpoint": m.group(2)}
-        for p in parts[1:]:
-            if ":" in p:
-                k, v = p.split(":", 1)
-                item[k.strip().lower()] = v.strip()
-        ep = item["endpoint"]
-        region = parse_colab_region(ep)
-        if region:
-            item["region"] = region
-        if ep not in by_endpoint:
-            by_endpoint[ep] = item
-            ordered_keys.append(ep)
-        elif by_endpoint[ep].get("name") == "?" and item.get("name") != "?":
-            by_endpoint[ep] = item
-    return [by_endpoint[k] for k in ordered_keys]
-
-
-def parse_whoami_output(text: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in text.splitlines():
-        for key in ("Auth provider", "Email", "Expires in"):
-            if line.startswith(f"{key}:"):
-                out[key.lower().replace(" ", "_")] = line.split(":", 1)[1].strip()
-    return out
-
-
-def _parse_xssi_json(text: str) -> dict[str, Any] | None:
-    cleaned = text or ""
-    if cleaned.startswith(")]}'\n"):
-        cleaned = cleaned[5:]
-    elif cleaned.startswith(")]}'"):
-        cleaned = cleaned[4:].lstrip("\r\n")
-    try:
-        parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
-
-
-def parse_colab_gpu_eligibility(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalize official colab_cli ccu-info JSON into tier, balance, and eligible GPU list."""
-    raw_tier = payload.get("subscriptionTier")
-    if raw_tier is None:
-        raw_tier = payload.get("subscription_tier")
-    if raw_tier is None:
-        raw_tier = payload.get("tier")
-
-    raw_balance = payload.get("currentBalance")
-    if raw_balance is None:
-        raw_balance = payload.get("paidComputeUnitsBalance")
-    balance_f: float | None = None
-    if raw_balance is not None:
-        try:
-            balance_f = float(raw_balance)
-        except (TypeError, ValueError):
-            balance_f = None
-
-    eligible_gpus: list[str] = []
-    seen: set[str] = set()
-    eligible_gpus_known = any(
-        k in payload
-        for k in ("eligibleGpus", "eligible_gpus", "eligibleAccelerators", "eligible_accelerators")
-    )
-
-    def _add_gpu(name: Any) -> None:
-        norm = str(name or "").strip().upper()
-        if norm and norm != "NONE" and norm not in seen:
-            seen.add(norm)
-            eligible_gpus.append(norm)
-
-    accel_groups = payload.get("eligibleAccelerators") or payload.get("eligible_accelerators") or []
-    if isinstance(accel_groups, list):
-        for group in accel_groups:
-            if not isinstance(group, dict):
-                continue
-            variant = str(group.get("variant") or "").strip().upper()
-            if variant in ("VARIANT_GPU", "GPU", "1"):
-                models = group.get("models") or []
-                if isinstance(models, list):
-                    for m in models:
-                        _add_gpu(m)
-
-    flat_gpus = payload.get("eligibleGpus") or payload.get("eligible_gpus") or []
-    if isinstance(flat_gpus, list):
-        for m in flat_gpus:
-            _add_gpu(m)
-
-    supported_gpus = {gpu: (gpu in seen) for gpu in ALLOWED_GPUS}
-    all_gpus = {gpu: (gpu in seen) for gpu in ALL_COLAB_GPUS}
-    has_any_supported = any(supported_gpus.values())
-
-    tier_str = str(raw_tier).strip().upper() if raw_tier is not None else ""
-    if tier_str in ("SUBSCRIPTION_TIER_PRO_PLUS", "PRO_PLUS", "2"):
-        subscription_tier = "PRO_PLUS"
-    elif tier_str in ("SUBSCRIPTION_TIER_PRO", "PRO", "1"):
-        subscription_tier = "PRO"
-    elif tier_str in ("SUBSCRIPTION_TIER_FREE", "FREE"):
-        subscription_tier = "FREE"
-    elif tier_str in ("SUBSCRIPTION_TIER_NONE", "NONE", "0"):
-        subscription_tier = "PAID" if (balance_f is not None and balance_f > 0) else "FREE"
-    elif tier_str in ("SUBSCRIPTION_TIER_UNSPECIFIED", "UNSPECIFIED", ""):
-        if has_any_supported or (balance_f is not None and balance_f > 0):
-            subscription_tier = "PAID"
-        elif eligible_gpus_known or (balance_f is not None and balance_f <= 0):
-            subscription_tier = "FREE"
-        else:
-            subscription_tier = "UNKNOWN"
-    else:
-        subscription_tier = tier_str.removeprefix("SUBSCRIPTION_TIER_")
-
-    return {
-        "subscription_tier": subscription_tier,
-        "eligible_gpus": eligible_gpus,
-        "eligible_gpus_known": eligible_gpus_known,
-        "supported_gpus": supported_gpus,
-        "all_gpus": all_gpus,
-        "has_any_supported_gpu": has_any_supported,
-        "balance_cu": balance_f,
-    }
-
-
-def build_remote_probe_code(vllm_api_key: str = "") -> str:
-    header = f"import json, os, shutil, subprocess, time, urllib.request\nPROBE_KEY = {json.dumps(vllm_api_key)}\n"
-    return header + """
-res = {
-    "heartbeat_ts": int(time.time()),
-    "gpu": None,
-    "vm": {},
-    "vllm_alive": False,
-    "vllm_ready": False,
-    "vllm_pid": None,
-    "models": [],
-    "cf_alive": False,
-    "cf_pid": None,
-    "log_tail": "",
-    "cf_log_tail": "",
-}
-
-try:
-    try:
-        out = subprocess.check_output([
-            "nvidia-smi",
-            "--query-gpu=name,memory.used,memory.total,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,compute_cap",
-            "--format=csv,noheader,nounits"
-        ], text=True, timeout=8).strip().splitlines()
-        if out:
-            def _f(v):
-                try:
-                    return float(v)
-                except Exception:
-                    return 0.0
-            c = [x.strip() for x in out[0].split(",")]
-            res["gpu"] = {
-                "name": c[0],
-                "mem_used_mib": _f(c[1]),
-                "mem_total_mib": _f(c[2]),
-                "util_pct": _f(c[3]),
-                "mem_util_pct": _f(c[4]),
-                "temp_c": _f(c[5]),
-                "power_w": _f(c[6]),
-                "power_limit_w": _f(c[7]),
-                "compute_cap": _f(c[8]),
-            }
-    except Exception as e:
-        res["gpu_error"] = str(e)
-
-    try:
-        mem = {}
-        for line in open("/proc/meminfo"):
-            parts = line.split(":")
-            if len(parts) == 2:
-                mem[parts[0].strip()] = int(parts[1].strip().split()[0])
-        tot_kib = mem.get("MemTotal", 0)
-        avail_kib = mem.get("MemAvailable", 0)
-        used_kib = max(0, tot_kib - avail_kib)
-        du = shutil.disk_usage("/content" if os.path.exists("/content") else "/")
-        la1, la5, _ = os.getloadavg()
-        up_s = float(open("/proc/uptime").read().split()[0])
-        res["vm"] = {
-            "cpu_count": os.cpu_count() or 1,
-            "load_1m": round(la1, 2),
-            "load_5m": round(la5, 2),
-            "ram_used_gib": round(used_kib / 1048576.0, 2),
-            "ram_total_gib": round(tot_kib / 1048576.0, 2),
-            "disk_used_gib": round(du.used / 1073741824.0, 2),
-            "disk_total_gib": round(du.total / 1073741824.0, 2),
-            "uptime_sec": int(up_s),
-        }
-    except Exception:
-        pass
-
-    def _reap_zombies():
-        while True:
-            try:
-                wpid, _ = os.waitpid(-1, os.WNOHANG)
-                if wpid <= 0:
-                    break
-            except ChildProcessError:
-                break
-            except Exception:
-                break
-
-    def _pid_alive(pid):
-        try:
-            os.kill(pid, 0)
-        except Exception:
-            return False
-        try:
-            st = open(f"/proc/{pid}/stat").read()
-            rp = st.rfind(")")
-            if rp != -1:
-                fields = st[rp + 2 :].split()
-                if fields and fields[0] in ("Z", "X"):
-                    return False
-        except Exception:
-            pass
-        return True
-
-    _reap_zombies()
-
-    for pid_file, alive_key, pid_key in (
-        ("/content/vllm.pid", "vllm_alive", "vllm_pid"),
-        ("/content/cloudflared.pid", "cf_alive", "cf_pid"),
-    ):
-        if os.path.exists(pid_file):
-            try:
-                pid = int(open(pid_file).read().strip())
-                if _pid_alive(pid):
-                    res[alive_key] = True
-                    res[pid_key] = pid
-            except Exception:
-                pass
-
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2) as hr:
-            if hr.status == 200:
-                res["vllm_ready"] = True
-                res["vllm_alive"] = True
-    except Exception:
-        pass
-
-    req = None
-    try:
-        req = urllib.request.Request("http://127.0.0.1:8000/v1/models")
-        if PROBE_KEY:
-            req.add_header("Authorization", "Bearer " + PROBE_KEY)
-        with urllib.request.urlopen(req, timeout=2) as r:
-            data = json.loads(r.read().decode())
-            res["vllm_ready"] = True
-            res["vllm_alive"] = True
-            res["models"] = [m.get("id", "") for m in data.get("data", [])]
-    except urllib.error.HTTPError as he:
-        if he.code in (401, 403):
-            res["vllm_ready"] = True
-            res["vllm_alive"] = True
-    except Exception:
-        pass
-    finally:
-        req = None
-        PROBE_KEY = ""
-
-    for path, key in (("/content/vllm.log", "log_tail"), ("/content/cloudflared.log", "cf_log_tail")):
-        if os.path.exists(path):
-            with open(path, "rb") as f:
-                f.seek(0, os.SEEK_END)
-                sz = f.tell()
-                f.seek(max(0, sz - 6000))
-                res[key] = f.read().decode("utf-8", "replace")
-
-    print("COLAB_PROBE_JSON:" + json.dumps(res))
-finally:
-    PROBE_KEY = ""
-    del PROBE_KEY
-    for _k in ("req",):
-        globals().pop(_k, None)
-""".strip()
-
-
 def _extra_args_key_for_engine(engine: str) -> str:
     eng = normalize_engine(engine)
     if eng == "sglang":
@@ -718,971 +190,6 @@ def _extra_args_key_for_engine(engine: str) -> str:
     if eng == "llama_cpp":
         return "extra_llama_args"
     return "extra_vllm_args"
-
-
-def build_remote_stop_engine_code() -> str:
-    """Build remote Colab script to stop only the inference engine process (never stops the GPU VM)."""
-    return """
-import os, signal, time
-
-def _reap_zombies():
-    while True:
-        try:
-            wpid, _ = os.waitpid(-1, os.WNOHANG)
-            if wpid <= 0:
-                break
-        except ChildProcessError:
-            break
-        except Exception:
-            break
-
-def _pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except Exception:
-        return False
-    try:
-        st = open(f"/proc/{pid}/stat").read()
-        rp = st.rfind(")")
-        if rp != -1:
-            fields = st[rp + 2 :].split()
-            if fields and fields[0] in ("Z", "X"):
-                return False
-    except Exception:
-        pass
-    return True
-
-def _stop_pid_tree(pid):
-    if not _pid_alive(pid):
-        return False
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgid(os.getpid()):
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            return False
-    for _ in range(15):
-        _reap_zombies()
-        if not _pid_alive(pid):
-            return True
-        time.sleep(0.35)
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgid(os.getpid()):
-            os.killpg(pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
-    time.sleep(0.3)
-    _reap_zombies()
-    return True
-
-_reap_zombies()
-stopped = []
-seen = set()
-my_pid = os.getpid()
-
-for pid_file in ("/content/vllm.pid", "/content/engine.pid"):
-    if os.path.exists(pid_file):
-        try:
-            pid = int(open(pid_file).read().strip())
-            if pid > 1 and pid != my_pid and pid not in seen:
-                seen.add(pid)
-                if _stop_pid_tree(pid):
-                    stopped.append(pid)
-        except Exception:
-            pass
-        try:
-            os.remove(pid_file)
-        except Exception:
-            pass
-
-# Also clean up any detached inference server or active engine install subprocesses
-for entry in os.listdir("/proc"):
-    if not entry.isdigit():
-        continue
-    pid = int(entry)
-    if pid <= 1 or pid == my_pid or pid in seen:
-        continue
-    try:
-        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "replace")
-    except Exception:
-        continue
-    if any(
-        needle in cmdline
-        for needle in (
-            "vllm serve",
-            "vllm.entrypoints",
-            "sglang.launch_server",
-            "llama-server",
-            "/opt/sglang-venv",
-            "/opt/vllm-venv",
-        )
-    ):
-        seen.add(pid)
-        if _stop_pid_tree(pid):
-            stopped.append(pid)
-
-with open("/content/vllm.log", "a") as lf:
-    lf.write("[bootstrap] Engine stopped by user (pids=" + str(stopped) + "); GPU VM remains active.\\n")
-print("STOPPED_ENGINE:" + ",".join(str(p) for p in stopped))
-""".strip()
-
-
-def build_remote_vllm_launch_code(
-    model: str,
-    served_name: str,
-    max_num_seqs: int,
-    cfg: dict[str, Any],
-    hf_token: str = "",
-    vllm_api_key: str = "",
-    force_restart: bool = False,
-    extra_args_override: str | None = None,
-) -> str:
-    raw_extra = extra_args_override if extra_args_override is not None else str(cfg.get("extra_vllm_args", ""))
-    # Validate full canonical argv through strict allowlist before building remote launch script
-    build_canonical_launch_argv(
-        engine="vllm",
-        model=model,
-        served_model_name=served_name,
-        max_model_len=int(cfg["max_model_len"]),
-        max_num_seqs=int(max_num_seqs),
-        extra_args=raw_extra,
-        include_runtime_bind=True,
-        host="127.0.0.1",
-        port=8000,
-    )
-    clean_model = validate_model_id(model)
-    clean_alias = validate_served_model_name(served_name)
-    extra_tokens = validate_extra_args("vllm", raw_extra)
-    payload = json.dumps(
-        {
-            "model": clean_model,
-            "served_name": clean_alias,
-            "max_model_len": int(cfg["max_model_len"]),
-            "max_num_seqs": int(max_num_seqs),
-            "extra_tokens": extra_tokens,
-            "hf_token": hf_token,
-            "vllm_api_key": vllm_api_key,
-            "force_restart": force_restart,
-        }
-    )
-    return f"""
-import json, os, shutil, signal, subprocess, time, urllib.request
-
-cfg = json.loads({payload!r})
-env = None
-_hf_tok = ""
-_vllm_key = ""
-
-def _reap_zombies():
-    while True:
-        try:
-            wpid, _ = os.waitpid(-1, os.WNOHANG)
-            if wpid <= 0:
-                break
-        except ChildProcessError:
-            break
-        except Exception:
-            break
-
-def _pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except Exception:
-        return False
-    try:
-        st = open(f"/proc/{{pid}}/stat").read()
-        rp = st.rfind(")")
-        if rp != -1:
-            fields = st[rp + 2 :].split()
-            if fields and fields[0] in ("Z", "X"):
-                return False
-    except Exception:
-        pass
-    return True
-
-def _kill_pid_tree(pid):
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgid(os.getpid()):
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            return
-    for _ in range(25):
-        _reap_zombies()
-        if not _pid_alive(pid):
-            return
-        time.sleep(0.4)
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgid(os.getpid()):
-            os.killpg(pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
-    time.sleep(0.3)
-    _reap_zombies()
-
-try:
-    _reap_zombies()
-    if os.path.exists("/content/vllm.pid"):
-        try:
-            old_pid = int(open("/content/vllm.pid").read().strip())
-            if _pid_alive(old_pid):
-                if cfg["force_restart"]:
-                    _kill_pid_tree(old_pid)
-                else:
-                    print("ALREADY_RUNNING:" + str(old_pid))
-                    raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception:
-            pass
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
-    env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    if _vllm_key:
-        env["VLLM_API_KEY"] = _vllm_key
-
-    extra_tokens = list(cfg["extra_tokens"])
-    has_explicit_quant = "--quantization" in extra_tokens or "--dtype" in extra_tokens
-    has_prebaked_quant = has_explicit_quant
-    is_qwen4 = "qwen4" in cfg["model"].lower()
-    req = None
-    try:
-        req = urllib.request.Request("https://huggingface.co/" + cfg["model"] + "/raw/main/config.json")
-        if _hf_tok:
-            req.add_header("Authorization", "Bearer " + _hf_tok)
-        remote_cfg = json.loads(urllib.request.urlopen(req, timeout=12).read().decode())
-        if not has_prebaked_quant:
-            has_prebaked_quant = bool(remote_cfg.get("quantization_config"))
-        archs = remote_cfg.get("architectures") or []
-        mtype = str(remote_cfg.get("model_type") or "").lower()
-        if mtype.startswith("qwen4") or any("qwen4" in str(a).lower() for a in archs):
-            is_qwen4 = True
-    except Exception:
-        if not has_prebaked_quant:
-            has_prebaked_quant = "fp8" in cfg["model"].lower()
-    finally:
-        req = None
-
-    venv_dir = "/opt/vllm-venv"
-    venv_py = venv_dir + "/bin/python"
-    venv_vllm = venv_dir + "/bin/vllm"
-
-    def _vllm_supports_qwen4(py_exe):
-        if not os.path.exists(py_exe):
-            return False
-        try:
-            chk = subprocess.run(
-                [py_exe, "-c", "import vllm.model_executor.models.registry as r; import inspect; src=inspect.getsource(r); raise SystemExit(0 if 'Qwen4MoeForConditionalGeneration' in src else 1)"],
-                capture_output=True, text=True, timeout=20, shell=False
-            )
-            return chk.returncode == 0
-        except Exception:
-            return False
-
-    vllm_bin = None
-    if is_qwen4:
-        if os.path.exists(venv_vllm) and _vllm_supports_qwen4(venv_py):
-            vllm_bin = venv_vllm
-        else:
-            with open("/content/vllm.log", "a") as lf:
-                lf.write("[bootstrap] Installing vLLM nightly (Qwen4 support) into isolated Python 3.12 venv (/opt/vllm-venv)...\\n")
-                lf.flush()
-                if not shutil.which("uv"):
-                    subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
-                if not os.path.exists(venv_py):
-                    subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
-                subprocess.check_call(
-                    [
-                        "uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U",
-                        "vllm", "tiktoken", "--torch-backend=auto",
-                        "--extra-index-url", "https://wheels.vllm.ai/nightly",
-                    ],
-                    stdout=lf, stderr=lf, shell=False,
-                )
-            vllm_bin = venv_vllm
-        env["VLLM_ENGINE_READY_TIMEOUT_S"] = "1800"
-    else:
-        if os.path.exists(venv_vllm):
-            vllm_bin = venv_vllm
-        elif shutil.which("vllm"):
-            vllm_bin = shutil.which("vllm")
-        else:
-            with open("/content/vllm.log", "a") as lf:
-                lf.write("[bootstrap] Installing vLLM into isolated Python 3.12 venv (/opt/vllm-venv)...\\n")
-                lf.flush()
-                if not shutil.which("uv"):
-                    subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
-                if not os.path.exists(venv_py):
-                    subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
-                subprocess.check_call(
-                    ["uv", "pip", "install", "--python", venv_py, "-U", "vllm", "tiktoken"],
-                    stdout=lf, stderr=lf, shell=False,
-                )
-            vllm_bin = venv_vllm
-
-    cmd = [
-        vllm_bin, "serve", cfg["model"],
-        "--served-model-name", cfg["served_name"],
-        "--host", "127.0.0.1",
-        "--port", "8000",
-        "--max-model-len", str(cfg["max_model_len"]),
-        "--max-num-seqs", str(cfg["max_num_seqs"]),
-    ]
-    if "--tensor-parallel-size" not in extra_tokens:
-        cmd.extend(["--tensor-parallel-size", "1"])
-    if "--kv-cache-dtype" not in extra_tokens:
-        cmd.extend(["--kv-cache-dtype", "auto"])
-    if not has_prebaked_quant:
-        cmd.extend(["--quantization", "fp8"])
-    if is_qwen4 and "--trust-remote-code" not in extra_tokens:
-        cmd.append("--trust-remote-code")
-    cmd.extend(extra_tokens)
-
-    with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Launching vllm alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(cmd) + "\\n")
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("VLLM_API_KEY", None)
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, _hf_tok, _vllm_key
-    for _k in ("req",):
-        globals().pop(_k, None)
-""".strip()
-
-
-def build_remote_sglang_launch_code(
-    model: str,
-    served_name: str,
-    max_num_seqs: int,
-    cfg: dict[str, Any],
-    hf_token: str = "",
-    vllm_api_key: str = "",
-    force_restart: bool = False,
-    extra_args_override: str | None = None,
-) -> str:
-    raw_extra = extra_args_override if extra_args_override is not None else str(cfg.get("extra_sglang_args", ""))
-    cmd_argv = build_canonical_launch_argv(
-        engine="sglang",
-        model=model,
-        served_model_name=served_name,
-        max_model_len=int(cfg["max_model_len"]),
-        max_num_seqs=int(max_num_seqs),
-        extra_args=raw_extra,
-        include_runtime_bind=True,
-        host="127.0.0.1",
-        port=8000,
-    )
-    clean_model = validate_model_id(model)
-    clean_alias = validate_served_model_name(served_name)
-    payload = json.dumps(
-        {
-            "model": clean_model,
-            "served_name": clean_alias,
-            "max_model_len": int(cfg["max_model_len"]),
-            "max_num_seqs": int(max_num_seqs),
-            "cmd_argv": cmd_argv,
-            "hf_token": hf_token,
-            "vllm_api_key": vllm_api_key,
-            "force_restart": force_restart,
-        }
-    )
-    return f"""
-import json, os, shutil, signal, subprocess, time, urllib.request
-
-cfg = json.loads({payload!r})
-env = None
-cmd = []
-_hf_tok = ""
-_vllm_key = ""
-
-def _reap_zombies():
-    while True:
-        try:
-            wpid, _ = os.waitpid(-1, os.WNOHANG)
-            if wpid <= 0:
-                break
-        except ChildProcessError:
-            break
-        except Exception:
-            break
-
-def _pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except Exception:
-        return False
-    try:
-        st = open(f"/proc/{{pid}}/stat").read()
-        rp = st.rfind(")")
-        if rp != -1:
-            fields = st[rp + 2 :].split()
-            if fields and fields[0] in ("Z", "X"):
-                return False
-    except Exception:
-        pass
-    return True
-
-def _kill_pid_tree(pid):
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgid(os.getpid()):
-            os.killpg(pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            return
-    for _ in range(25):
-        _reap_zombies()
-        if not _pid_alive(pid):
-            return
-        time.sleep(0.4)
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgid(os.getpid()):
-            os.killpg(pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
-    time.sleep(0.3)
-    _reap_zombies()
-
-try:
-    _reap_zombies()
-    if os.path.exists("/content/vllm.pid"):
-        try:
-            old_pid = int(open("/content/vllm.pid").read().strip())
-            if _pid_alive(old_pid):
-                if cfg["force_restart"]:
-                    _kill_pid_tree(old_pid)
-                else:
-                    print("ALREADY_RUNNING:" + str(old_pid))
-                    raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception:
-            pass
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
-    env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    if _vllm_key:
-        env["SGLANG_API_KEY"] = _vllm_key
-
-    is_qwen4 = "qwen4" in cfg["model"].lower()
-    req = None
-    try:
-        req = urllib.request.Request("https://huggingface.co/" + cfg["model"] + "/raw/main/config.json")
-        if _hf_tok:
-            req.add_header("Authorization", "Bearer " + _hf_tok)
-        remote_cfg = json.loads(urllib.request.urlopen(req, timeout=12).read().decode())
-        archs = remote_cfg.get("architectures") or []
-        mtype = str(remote_cfg.get("model_type") or "").lower()
-        if mtype.startswith("qwen4") or any("qwen4" in str(a).lower() for a in archs):
-            is_qwen4 = True
-    except Exception:
-        pass
-    finally:
-        req = None
-
-    venv_dir = "/opt/sglang-venv"
-    venv_py = venv_dir + "/bin/python"
-
-    def _has_sglang(py_exe):
-        if not os.path.exists(py_exe):
-            return False
-        try:
-            chk = subprocess.run(
-                [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sglang') else 1)"],
-                capture_output=True, text=True, timeout=15, shell=False,
-            )
-            return chk.returncode == 0
-        except Exception:
-            return False
-
-    def _sglang_has_qwen4(py_exe):
-        try:
-            chk = subprocess.run(
-                [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sglang.srt.function_call.qwen4_detector') else 1)"],
-                capture_output=True, text=True, timeout=15, shell=False,
-            )
-            return chk.returncode == 0
-        except Exception:
-            return False
-
-    if not _has_sglang(venv_py):
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing SGLang into isolated Python 3.12 venv (/opt/sglang-venv)...\\n")
-            lf.flush()
-            if not shutil.which("uv"):
-                subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
-            if not os.path.exists(venv_py):
-                subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
-            subprocess.check_call(
-                ["uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U", "sglang[all]", "tiktoken"],
-                stdout=lf, stderr=lf, shell=False,
-            )
-
-    if is_qwen4 and not _sglang_has_qwen4(venv_py):
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Applying official SGLang Qwen4 day-0 support overlay (PR #55182)...\\n")
-            lf.flush()
-            q4_repo = "/opt/sglang-qwen4"
-            if not os.path.isdir(q4_repo + "/.git"):
-                os.makedirs(q4_repo, exist_ok=True)
-                subprocess.check_call(["git", "init", q4_repo], stdout=lf, stderr=lf, shell=False)
-                subprocess.check_call(
-                    ["git", "-C", q4_repo, "remote", "add", "origin", "https://github.com/sgl-project/sglang.git"],
-                    stdout=lf, stderr=lf, shell=False,
-                )
-            subprocess.check_call(
-                ["git", "-C", q4_repo, "fetch", "--depth", "1", "origin", "refs/pull/55182/head"],
-                stdout=lf, stderr=lf, shell=False,
-            )
-            subprocess.check_call(
-                ["git", "-C", q4_repo, "checkout", "--detach", "FETCH_HEAD"],
-                stdout=lf, stderr=lf, shell=False,
-            )
-            subprocess.check_call(
-                ["uv", "pip", "install", "--python", venv_py, "--no-deps", "--no-build-isolation", "-e", q4_repo + "/python"],
-                stdout=lf, stderr=lf, shell=False,
-            )
-
-    safe_cmd = list(cfg["cmd_argv"])
-    if safe_cmd and safe_cmd[0] == "python3":
-        safe_cmd[0] = venv_py
-    if is_qwen4 and "--trust-remote-code" not in safe_cmd:
-        safe_cmd.append("--trust-remote-code")
-    cmd = list(safe_cmd)
-    if _vllm_key:
-        cmd.extend(["--api-key", _vllm_key])
-
-    with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Launching sglang alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\\n")
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("SGLANG_API_KEY", None)
-        env.pop("VLLM_API_KEY", None)
-    cmd = []
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, cmd, _hf_tok, _vllm_key
-    for _k in ("api", "rel_req", "req"):
-        globals().pop(_k, None)
-""".strip()
-
-
-def build_remote_llama_launch_code(
-    model: str,
-    served_name: str,
-    max_num_seqs: int,
-    cfg: dict[str, Any],
-    hf_token: str = "",
-    vllm_api_key: str = "",
-    force_restart: bool = False,
-    extra_args_override: str | None = None,
-) -> str:
-    raw_extra = extra_args_override if extra_args_override is not None else str(cfg.get("extra_llama_args", ""))
-    raw_gguf = str(cfg.get("gguf_file") or "").strip()
-    clean_gguf = validate_gguf_file(raw_gguf) if raw_gguf else ""
-    # Strictly validate all fields and extra flags through allowlist
-    build_canonical_launch_argv(
-        engine="llama_cpp",
-        model=model,
-        served_model_name=served_name,
-        max_model_len=int(cfg["max_model_len"]),
-        max_num_seqs=int(max_num_seqs),
-        extra_args=raw_extra,
-        gguf_file=clean_gguf or None,
-        include_runtime_bind=True,
-        host="127.0.0.1",
-        port=8000,
-    )
-    clean_model = validate_model_id(model)
-    clean_alias = validate_served_model_name(served_name)
-    extra_tokens = validate_extra_args("llama_cpp", raw_extra)
-    payload = json.dumps(
-        {
-            "model": clean_model,
-            "gguf_file": clean_gguf,
-            "served_name": clean_alias,
-            "max_model_len": int(cfg["max_model_len"]),
-            "max_num_seqs": int(max_num_seqs),
-            "extra_tokens": extra_tokens,
-            "hf_token": hf_token,
-            "vllm_api_key": vllm_api_key,
-            "force_restart": force_restart,
-        }
-    )
-    return f"""
-import importlib.util, json, os, re, shutil, signal, stat, subprocess, tarfile, time, urllib.request, zipfile
-
-cfg = json.loads({payload!r})
-env = None
-cmd = []
-_hf_tok = ""
-_vllm_key = ""
-try:
-    def _reap_zombies():
-        while True:
-            try:
-                wpid, _ = os.waitpid(-1, os.WNOHANG)
-                if wpid <= 0:
-                    break
-            except ChildProcessError:
-                break
-            except Exception:
-                break
-
-    def _pid_alive(pid):
-        try:
-            os.kill(pid, 0)
-        except Exception:
-            return False
-        try:
-            st = open(f"/proc/{{pid}}/stat").read()
-            rp = st.rfind(")")
-            if rp != -1:
-                fields = st[rp + 2 :].split()
-                if fields and fields[0] in ("Z", "X"):
-                    return False
-        except Exception:
-            pass
-        return True
-
-    def _kill_pid_tree(pid):
-        try:
-            pgid = os.getpgid(pid)
-            if pgid != os.getpgid(os.getpid()):
-                os.killpg(pgid, signal.SIGTERM)
-            else:
-                os.kill(pid, signal.SIGTERM)
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                return
-        for _ in range(25):
-            _reap_zombies()
-            if not _pid_alive(pid):
-                return
-            time.sleep(0.4)
-        try:
-            pgid = os.getpgid(pid)
-            if pgid != os.getpgid(os.getpid()):
-                os.killpg(pgid, signal.SIGKILL)
-            else:
-                os.kill(pid, signal.SIGKILL)
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
-        time.sleep(0.3)
-        _reap_zombies()
-
-    _reap_zombies()
-    if os.path.exists("/content/vllm.pid"):
-        try:
-            old_pid = int(open("/content/vllm.pid").read().strip())
-            if _pid_alive(old_pid):
-                if cfg["force_restart"]:
-                    _kill_pid_tree(old_pid)
-                else:
-                    print("ALREADY_RUNNING:" + str(old_pid))
-                    raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception:
-            pass
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
-    env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    if _vllm_key:
-        env["LLAMA_API_KEY"] = _vllm_key
-
-    def _find_llama_server():
-        for candidate in (
-            shutil.which("llama-server"),
-            "/content/llama-bin/llama-server",
-            "/content/llama.cpp/build/bin/llama-server",
-            "/usr/local/bin/llama-server",
-        ):
-            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-        for root_dir in ("/content/llama-bin", "/content/llama.cpp/build"):
-            if os.path.isdir(root_dir):
-                for dp, _dn, fns in os.walk(root_dir):
-                    if "llama-server" in fns:
-                        p = os.path.join(dp, "llama-server")
-                        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                        return p
-        return None
-
-    llama_bin = _find_llama_server()
-    if not llama_bin:
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing llama-server (llama.cpp) on Colab runtime...\\n")
-            lf.flush()
-            installed_prebuilt = False
-            try:
-                rel_req = urllib.request.Request(
-                    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
-                    headers={{"Accept": "application/vnd.github+json", "User-Agent": "llm-colab-studio-bootstrap/1.0"}},
-                )
-                rel = json.loads(urllib.request.urlopen(rel_req, timeout=20).read().decode())
-                assets = rel.get("assets") if isinstance(rel, dict) else []
-                chosen_url = ""
-                chosen_name = ""
-                for pattern in (
-                    lambda n: n.startswith("llama-") and "bin-ubuntu-cuda-12." in n and "-x64.tar.gz" in n,
-                    lambda n: n.startswith("llama-") and "bin-ubuntu-cuda-" in n and "-x64.tar.gz" in n,
-                    lambda n: n.startswith("llama-") and "bin-ubuntu-cuda-" in n and "-x64.zip" in n,
-                ):
-                    for a in assets:
-                        aname = str(a.get("name") or "").lower()
-                        aurl = str(a.get("browser_download_url") or "")
-                        if aurl.startswith("https://github.com/ggml-org/llama.cpp/releases/download/") and pattern(aname):
-                            chosen_url = aurl
-                            chosen_name = aname
-                            break
-                    if chosen_url:
-                        break
-                if chosen_url:
-                    os.makedirs("/content/llama-bin", exist_ok=True)
-                    arch_path = "/content/llama-bin/" + ("release.tar.gz" if chosen_name.endswith(".tar.gz") else "release.zip")
-                    lf.write("[bootstrap] Downloading prebuilt llama.cpp release: " + chosen_name + "\\n")
-                    lf.flush()
-                    dl_req = urllib.request.Request(
-                        chosen_url,
-                        headers={{"User-Agent": "llm-colab-studio-bootstrap/1.0"}},
-                    )
-                    max_arch_bytes = 512 * 1024 * 1024
-                    dl_bytes = 0
-                    with urllib.request.urlopen(dl_req, timeout=120) as dl_resp, open(arch_path, "wb") as out_f:
-                        while True:
-                            chunk = dl_resp.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            dl_bytes += len(chunk)
-                            if dl_bytes > max_arch_bytes:
-                                raise RuntimeError("Prebuilt llama.cpp archive exceeded 512 MiB cap.")
-                            out_f.write(chunk)
-                    target_root = os.path.realpath("/content/llama-bin")
-                    if arch_path.endswith(".tar.gz"):
-                        with tarfile.open(arch_path, "r:gz") as tf:
-                            for member in tf.getmembers():
-                                if not (member.isfile() or member.isdir()):
-                                    continue
-                                dest = os.path.realpath(os.path.join(target_root, member.name))
-                                if dest.startswith(target_root + os.sep) or dest == target_root:
-                                    tf.extract(member, target_root)
-                    else:
-                        with zipfile.ZipFile(arch_path, "r") as zf:
-                            for member in zf.infolist():
-                                mode_type = (member.external_attr >> 16) & 0o170000
-                                if mode_type not in (0, 0o100000, 0o040000):
-                                    continue
-                                dest = os.path.realpath(os.path.join(target_root, member.filename))
-                                if dest.startswith(target_root + os.sep) or dest == target_root:
-                                    zf.extract(member, target_root)
-                    if os.path.exists(arch_path):
-                        os.remove(arch_path)
-                    llama_bin = _find_llama_server()
-                    if llama_bin:
-                        test_env = env.copy()
-                        bdir = os.path.dirname(os.path.realpath(llama_bin))
-                        test_env["LD_LIBRARY_PATH"] = bdir + ":/usr/local/cuda/lib64:" + test_env.get("LD_LIBRARY_PATH", "")
-                        chk = subprocess.run([llama_bin, "--version"], env=test_env, capture_output=True, text=True, timeout=15, shell=False)
-                        if chk.returncode != 0:
-                            lf.write("[bootstrap] Prebuilt llama-server check failed (" + (chk.stderr or chk.stdout)[:200] + "); falling back to CUDA source build...\\n")
-                            lf.flush()
-                            llama_bin = None
-                    installed_prebuilt = bool(llama_bin)
-            except Exception as exc:
-                lf.write("[bootstrap] Prebuilt llama-server download unavailable (" + str(exc) + "); building CUDA binary...\\n")
-                lf.flush()
-
-            if not installed_prebuilt:
-                if not os.path.isdir("/content/llama.cpp"):
-                    subprocess.check_call(
-                        ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", "/content/llama.cpp"],
-                        stdout=lf,
-                        stderr=lf,
-                        shell=False,
-                    )
-                subprocess.check_call(
-                    [
-                        "cmake", "-S", "/content/llama.cpp", "-B", "/content/llama.cpp/build",
-                        "-DGGML_CUDA=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_CURL=OFF",
-                    ],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                subprocess.check_call(
-                    ["cmake", "--build", "/content/llama.cpp/build", "--target", "llama-server", "-j"],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                llama_bin = _find_llama_server()
-            if not llama_bin:
-                raise RuntimeError("Failed to install or locate llama-server binary.")
-
-    bin_dir = os.path.dirname(os.path.realpath(llama_bin))
-    existing_ld = env.get("LD_LIBRARY_PATH", "")
-    ld_parts = [bin_dir, "/usr/local/cuda/lib64"] + ([existing_ld] if existing_ld else [])
-    env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
-
-    if importlib.util.find_spec("huggingface_hub") is None:
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing huggingface_hub...\\n")
-            lf.flush()
-            installer = (
-                ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
-                if shutil.which("uv")
-                else ["pip", "install", "-qU", "huggingface_hub"]
-            )
-            subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
-
-    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
-
-    safe_repo_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["model"])
-    local_dir = os.path.join("/content/models", safe_repo_dir)
-    os.makedirs(local_dir, exist_ok=True)
-    gguf_file = str(cfg.get("gguf_file") or "").strip()
-
-    if not gguf_file:
-        api = HfApi(token=_hf_tok or None)
-        repo_files = [
-            f for f in api.list_repo_files(cfg["model"])
-            if f.lower().endswith(".gguf")
-            and "mmproj" not in os.path.basename(f).lower()
-            and not re.search(r"(?:^|/)(?:lora|loras|adapter|adapters)/|(?:^|[-_.])lora(?:[-_.]|\\.gguf$)", f, re.IGNORECASE)
-            and not f.startswith(("/", "-"))
-            and ".." not in f
-        ]
-        if not repo_files:
-            raise RuntimeError("No .gguf files found in HuggingFace repository " + cfg["model"])
-        preferred = [f for f in repo_files if "q4_k_m" in f.lower()]
-        gguf_file = sorted(preferred or repo_files)[0]
-
-    shard_m = re.match(r"^(?P<base>.+)-(?P<idx>\\d{{5}})-of-(?P<total>\\d{{5}})\\.gguf$", gguf_file, re.IGNORECASE)
-    with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Downloading GGUF weights from " + cfg["model"] + " (" + gguf_file + ")...\\n")
-        lf.flush()
-    if shard_m:
-        pattern = shard_m.group("base") + "-*-of-*.gguf"
-        snapshot_download(
-            repo_id=cfg["model"],
-            allow_patterns=[pattern],
-            local_dir=local_dir,
-            token=_hf_tok or None,
-        )
-        local_gguf_path = os.path.realpath(os.path.join(local_dir, gguf_file))
-    else:
-        local_gguf_path = os.path.realpath(
-            hf_hub_download(
-                repo_id=cfg["model"],
-                filename=gguf_file,
-                local_dir=local_dir,
-                token=_hf_tok or None,
-            )
-        )
-    if not local_gguf_path.startswith(os.path.realpath(local_dir) + os.sep):
-        raise RuntimeError("Resolved GGUF path escapes model download directory.")
-
-    safe_cmd = [
-        llama_bin,
-        "-m", local_gguf_path,
-        "--alias", cfg["served_name"],
-        "--host", "127.0.0.1",
-        "--port", "8000",
-        "--ctx-size", str(cfg["max_model_len"]),
-        "--parallel", str(cfg["max_num_seqs"]),
-    ] + list(cfg["extra_tokens"])
-    cmd = list(safe_cmd)
-    if _vllm_key:
-        cmd.extend(["--api-key", _vllm_key])
-
-    with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Launching llama-server alias=" + cfg["served_name"] + " parallel=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\\n")
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("LLAMA_API_KEY", None)
-        env.pop("VLLM_API_KEY", None)
-    cmd = []
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, cmd, _hf_tok, _vllm_key
-    for _k in ("api", "rel_req"):
-        globals().pop(_k, None)
-""".strip()
 
 
 class ColabEngineController:
@@ -1698,12 +205,33 @@ class ColabEngineController:
         self.state_dir = state_dir or STATE_DIR
         self.lock = threading.RLock()
         self.provision_lock = threading.Lock()
+        self.deploy_lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
+        self.refresh_lock = self._refresh_lock
+        self._stop_lock = threading.Lock()
+        self.stop_lock = self._stop_lock
+        self.tunnel_lock = threading.Lock()
         self.probe_lock = threading.Lock()
+        self._auth_lock = threading.RLock()
+        self._history_scrub_lock = threading.Lock()
+        self._tunnel_err_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.tunnel_proc: subprocess.Popen[str] | None = None
+        self._tunnel_stderr_tail: deque[str] = deque(maxlen=20)
+        self._tunnel_bound_port: int | None = None
+        self._tunnel_bound_session: str | None = None
         self._pending_oauth: _PendingOAuthFlow | None = None
+        self._colab_installed: bool = Path(self.colab_bin).exists()
+        self._session_epoch: int = 0
+        self._auth_epoch: int = 0
+        self._config_version: int = 0
+        self._remote_version: int = 0
+        self._cached_concurrency_key: Any = None
+        self._cached_concurrency: dict[str, Any] | None = None
+        self._cached_preview_key: Any = None
+        self._cached_preview: str | None = None
 
         self.env_vars: dict[str, str] = {}
         self.config: dict[str, Any] = {
@@ -1791,13 +319,17 @@ class ColabEngineController:
                 "vllm_ready": False,
                 "vllm_pid": None,
                 "models": [],
-                "cf_alive": False,
-                "cf_pid": None,
                 "log_tail": "",
-                "cf_log_tail": "",
             },
             "telemetry_history": [],
-            "tunnel": {"running": False, "local_url": None, "bind_hosts": ["127.0.0.1"], "pid": None},
+            "tunnel": {
+                "running": False,
+                "local_url": None,
+                "bind_hosts": ["127.0.0.1"],
+                "pid": None,
+                "port": None,
+                "session_name": None,
+            },
             "oauth_flow": {"pending": False, "auth_url": None, "error": None},
             "engine_stopped_by_user": False,
             "events": [],
@@ -1807,31 +339,103 @@ class ColabEngineController:
         self._last_gpu_avail_ts = 0.0
         self._tracked_session_endpoint: str | None = None
         self._session_started_ts: float | None = None
+        self._session_uptime_synced: bool = False
         self._session_start_cu: float | None = None
         self._last_active_ts: float | None = None
         self._consecutive_deploy_failures: int = 0
+        self._deploy_pending_readiness: bool = False
         self.reload_env(quiet=True)
         self._recompute_concurrency()
 
-    def apply_loaded_config(self, saved: dict[str, Any]) -> None:
+    def apply_loaded_config(self, saved: Any) -> None:
+        if not isinstance(saved, dict):
+            self.log(
+                "Saved runtime config is corrupt or not a JSON object; keeping safe defaults and disabling autostart.",
+                "warn",
+            )
+            with self.lock:
+                self.state["auto_enabled"] = False
+                self.state["phase"] = "idle"
+                self.state["next_retry_ts"] = None
+            return
+
+        had_invalid = False
         try:
             self.validate_and_update_config(saved)
-        except Exception:
-            pass
-        if self._honor_autostart:
+        except Exception as exc:
+            had_invalid = True
+            self.log(
+                f"Saved runtime config failed full validation ({exc}); applying valid fields individually and disabling autostart.",
+                "warn",
+            )
+            priority_keys = ("engine", "model", "model_meta", "enable_ram_offload", "gguf_file", "gguf_quant")
+            ordered_keys = [k for k in priority_keys if k in saved] + [
+                k for k in saved.keys() if k not in priority_keys and k != "launch_command"
+            ]
+            for key in ordered_keys:
+                try:
+                    self.validate_and_update_config({key: saved[key]})
+                except Exception as field_exc:
+                    self.log(f"Ignored invalid saved config field '{key}': {field_exc}", "warn")
+
+        if had_invalid:
+            with self.lock:
+                self.state["auto_enabled"] = False
+                self.state["phase"] = "idle"
+                self.state["next_retry_ts"] = None
+        elif self._honor_autostart:
             with self.lock:
                 self.state["auto_enabled"] = bool(self.config.get("autostart", True))
                 if self.state["auto_enabled"]:
                     self.state["phase"] = "autostart_queued"
 
+    def _scrub_secrets(self, text: str) -> str:
+        """Redact known secret values (VLLM_API_KEY, HF_TOKEN, etc.) from logs/errors/telemetry."""
+        if not text:
+            return ""
+        with self.lock:
+            ev = dict(self.env_vars)
+        secrets_to_mask: set[str] = set()
+        for key_name in ("VLLM_API_KEY", "HF_TOKEN"):
+            val = (ev.get(key_name) or "").strip()
+            if len(val) >= 6:
+                secrets_to_mask.add(val)
+        for env_name in (
+            "VLLM_API_KEY",
+            "HF_TOKEN",
+            "AUTH_SECRET",
+            "KEYRING_ENCRYPTION_KEY",
+            "DATABASE_URL",
+            "POSTGRES_PASSWORD",
+            "ADMIN_PASSWORD",
+        ):
+            val = (os.environ.get(env_name) or "").strip()
+            if len(val) >= 6:
+                secrets_to_mask.add(val)
+        scrubbed = text
+        for secret in sorted(secrets_to_mask, key=len, reverse=True):
+            if secret in scrubbed:
+                scrubbed = scrubbed.replace(secret, "[REDACTED]")
+        return scrubbed
+
     def log(self, msg: str, level: str = "info") -> None:
-        clean_msg = strip_ansi(str(msg or "")).strip()
+        clean_msg = self._scrub_secrets(strip_ansi(str(msg or "")).strip())
         stamp = time.strftime("%H:%M:%S")
         entry = {"time": stamp, "level": level, "msg": clean_msg}
         with self.lock:
             self.state["events"] = ([entry] + self.state["events"])[:100]
             if level == "error":
                 self.state["last_error"] = clean_msg
+        lvl_low = (level or "info").lower()
+        if lvl_low == "error":
+            py_level = logging.ERROR
+        elif lvl_low in ("warn", "warning"):
+            py_level = logging.WARNING
+        elif lvl_low == "debug":
+            py_level = logging.DEBUG
+        else:
+            py_level = logging.INFO
+        logger.log(py_level, "%s", clean_msg)
 
     def reload_env(self, quiet: bool = False) -> dict[str, Any]:
         file_vals = load_dotenv_file(self.env_path)
@@ -1844,6 +448,7 @@ class ColabEngineController:
         if colab_auth not in ("", "oauth2", "adc"):
             colab_auth = ""
         tunnel_binds = _val("TUNNEL_BIND_HOSTS")
+        allow_unauth_tunnel = _val("ALLOW_UNAUTHENTICATED_NON_LOOPBACK_TUNNEL")
         public_proxy_url = _val("PUBLIC_PROXY_URL").rstrip("/")
 
         with self.lock:
@@ -1852,11 +457,57 @@ class ColabEngineController:
                 "HF_TOKEN": hf_token,
                 "COLAB_AUTH": colab_auth,
                 "TUNNEL_BIND_HOSTS": tunnel_binds,
+                "ALLOW_UNAUTHENTICATED_NON_LOOPBACK_TUNNEL": allow_unauth_tunnel,
                 "PUBLIC_PROXY_URL": public_proxy_url,
             }
         if not quiet:
             self.log("Reloaded environment configuration.")
         return self.env_status()
+
+    def get_config_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe read-only copy of the current runtime configuration."""
+        with self.lock:
+            cfg = dict(self.config)
+            if isinstance(cfg.get("gpu_chain"), list):
+                cfg["gpu_chain"] = list(cfg["gpu_chain"])
+            if isinstance(cfg.get("model_meta"), dict):
+                cfg["model_meta"] = dict(cfg["model_meta"])
+            return cfg
+
+    def get_chat_proxy_target(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of the bound loopback tunnel target for /api/chat/test."""
+        if self.tunnel_proc is not None:
+            self._refresh_tunnel_status()
+        with self.lock:
+            tun = self.state.get("tunnel") or {}
+            running = bool(tun.get("running"))
+            bound_port: int | None = None
+            raw_port = tun.get("port")
+            if running and isinstance(raw_port, int) and not isinstance(raw_port, bool) and (1024 <= raw_port <= 65535):
+                bound_port = raw_port
+            elif running and isinstance(tun.get("local_url"), str):
+                parsed_u = urlparse(tun["local_url"])
+                if parsed_u.hostname in ("127.0.0.1", "localhost") and parsed_u.port and (1024 <= parsed_u.port <= 65535):
+                    bound_port = int(parsed_u.port)
+
+            if running and bound_port is not None:
+                url: str | None = f"http://127.0.0.1:{bound_port}/v1/chat/completions"
+                sess_name: str | None = str(tun.get("session_name")) if tun.get("session_name") else None
+            else:
+                running = False
+                bound_port = None
+                url = None
+                sess_name = None
+
+            return {
+                "running": running,
+                "port": bound_port,
+                "url": url,
+                "session_name": sess_name,
+                "served_model_name": str(self.config.get("served_model_name") or DEFAULT_SERVED_NAME),
+                "api_key": str(self.env_vars.get("VLLM_API_KEY") or ""),
+                "engine": str(self.config.get("engine") or "vllm"),
+            }
 
     def env_status(self) -> dict[str, Any]:
         with self.lock:
@@ -1938,14 +589,77 @@ class ColabEngineController:
                 return True
         return False
 
+    def _concurrency_cache_key_locked(self, cfg: dict[str, Any]) -> tuple[Any, ...]:
+        remote = self.state.get("remote") or {}
+        gpu = remote.get("gpu") or {}
+        vm = remote.get("vm") or {}
+        sessions = self.state.get("sessions") or []
+        active_hw = gpu.get("name") or (sessions[0].get("hardware") if sessions else None)
+        vram_mib = gpu.get("mem_total_mib")
+        ram_gib = vm.get("ram_total_gib")
+        eng = str(cfg.get("engine") or "vllm")
+        try:
+            extra_key = _extra_args_key_for_engine(eng)
+        except ValueError:
+            extra_key = "extra_vllm_args"
+        meta = cfg.get("model_meta")
+        meta_sig = (id(meta), meta.get("model_id"), meta.get("verified")) if isinstance(meta, dict) else None
+        return (
+            self._config_version,
+            self._remote_version,
+            eng,
+            str(cfg.get("model") or ""),
+            str(cfg.get("gguf_file") or ""),
+            str(cfg.get("gguf_quant") or ""),
+            int(cfg.get("max_model_len") or 0),
+            bool(cfg.get("enable_ram_offload", False)),
+            tuple(cfg.get("gpu_chain") or ()),
+            str(cfg.get(extra_key) or ""),
+            meta_sig,
+            active_hw,
+            vram_mib,
+            ram_gib,
+        )
+
+    def _preview_cache_key_locked(self, cfg: dict[str, Any], concurrency: dict[str, Any]) -> tuple[Any, ...]:
+        eng = str(cfg.get("engine") or "vllm")
+        try:
+            extra_key = _extra_args_key_for_engine(eng)
+        except ValueError:
+            extra_key = "extra_vllm_args"
+        ram_off = concurrency.get("ram_offload") if isinstance(concurrency, dict) else None
+        rec_flag = ram_off.get("recommended_flag") if isinstance(ram_off, dict) else None
+        off_fits = (
+            bool(ram_off.get("supported") is True and ram_off.get("fits_with_offload") is True)
+            if isinstance(ram_off, dict)
+            else False
+        )
+        return (
+            self._config_version,
+            self._remote_version,
+            eng,
+            str(cfg.get("model") or ""),
+            str(cfg.get("served_model_name") or ""),
+            int(cfg.get("max_model_len") or 0),
+            int(cfg.get("max_num_seqs") or 1),
+            str(cfg.get("gguf_file") or ""),
+            bool(cfg.get("enable_ram_offload", False)),
+            str(cfg.get(extra_key) or ""),
+            off_fits,
+            rec_flag,
+        )
+
     def get_launch_command_preview(self, concurrency: dict[str, Any] | None = None) -> str:
         if concurrency is None:
             concurrency = self._recompute_concurrency()
         with self.lock:
             cfg = dict(self.config)
+            cache_key = self._preview_cache_key_locked(cfg, concurrency)
+            if self._cached_preview_key == cache_key and self._cached_preview is not None:
+                return self._cached_preview
         eng = normalize_engine(str(cfg.get("engine") or "vllm"))
         eff_extra = self._effective_extra_args(cfg, concurrency)
-        return build_canonical_launch_command(
+        preview = build_canonical_launch_command(
             engine=eng,
             model=str(cfg["model"]),
             served_model_name=str(cfg["served_model_name"]),
@@ -1954,6 +668,11 @@ class ColabEngineController:
             extra_args=eff_extra,
             gguf_file=str(cfg.get("gguf_file") or "") or None,
         )
+        with self.lock:
+            if self._preview_cache_key_locked(self.config, concurrency) == cache_key:
+                self._cached_preview_key = cache_key
+                self._cached_preview = preview
+        return preview
 
     def record_token_speed(
         self,
@@ -1973,9 +692,8 @@ class ColabEngineController:
                 "experimental": True,
             }
 
-    def _recompute_concurrency(self) -> dict[str, Any]:
+    def _compute_concurrency_for_cfg(self, cfg: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            cfg = dict(self.config)
             remote = self.state.get("remote") or {}
             gpu = remote.get("gpu") or {}
             vm = remote.get("vm") or {}
@@ -1985,7 +703,7 @@ class ColabEngineController:
             ram_gib = vm.get("ram_total_gib")
 
         gpu_mem_util, kv_cache_dtype = self._extract_concurrency_hints(cfg)
-        rec = calculate_concurrency(
+        return calculate_concurrency(
             model_id=cfg["model"],
             max_model_len=int(cfg["max_model_len"]),
             gpu_name_or_tier=active_hw,
@@ -1999,20 +717,41 @@ class ColabEngineController:
             detected_ram_gib=ram_gib,
             enable_ram_offload=bool(cfg.get("enable_ram_offload", False)),
         )
+
+    def _recompute_concurrency(self) -> dict[str, Any]:
         with self.lock:
-            if (
-                self.config.get("auto_concurrency", True)
-                and rec.get("known")
-                and rec.get("recommended_seqs") is not None
-            ):
-                self.config["max_num_seqs"] = int(rec["recommended_seqs"])
+            start_ver = self._config_version
+            cfg = dict(self.config)
+            cache_key = self._concurrency_cache_key_locked(cfg)
+            if self._cached_concurrency_key == cache_key and self._cached_concurrency is not None:
+                cached = self._cached_concurrency
+                if (
+                    not cfg.get("auto_concurrency", True)
+                    or not cached.get("known")
+                    or cached.get("recommended_seqs") is None
+                    or int(cfg.get("max_num_seqs") or 0) == int(cached["recommended_seqs"])
+                ):
+                    return dict(cached)
+        rec = self._compute_concurrency_for_cfg(cfg)
+        with self.lock:
+            if self._config_version == start_ver:
+                if (
+                    self.config.get("auto_concurrency", True)
+                    and rec.get("known")
+                    and rec.get("recommended_seqs") is not None
+                ):
+                    new_seqs = int(rec["recommended_seqs"])
+                    if self.config.get("max_num_seqs") != new_seqs:
+                        self.config["max_num_seqs"] = new_seqs
+                        self._config_version += 1
+                self._cached_concurrency_key = self._concurrency_cache_key_locked(self.config)
+                self._cached_concurrency = dict(rec)
         return rec
 
-    def validate_and_update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        if "kv_cache_dtype" in patch:
-            kv_raw = str(patch["kv_cache_dtype"]).strip().lower()
-            if kv_raw not in ("auto", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2", "f16", "q8_0", "q4_0", "q4_1", "iq4_nl"):
-                raise ValueError("Unsupported kv_cache_dtype value")
+    def validate_config_patch(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Validate a config patch and return a new candidate config dict without mutating memory."""
+        if not isinstance(patch, dict):
+            raise ValueError("Config payload must be a JSON object")
 
         with self.lock:
             cfg = dict(self.config)
@@ -2034,13 +773,18 @@ class ColabEngineController:
         if "model" in patch:
             model = validate_model_id(str(patch["model"]))
             cfg["model"] = model
-            if model.lower() != prev_model.lower() and "model_meta" not in patch:
-                existing_meta = cfg.get("model_meta")
-                if (
-                    isinstance(existing_meta, dict)
-                    and str(existing_meta.get("model_id") or "").strip().lower() != model.lower()
-                ):
-                    cfg["model_meta"] = None
+            if model.lower() != prev_model.lower():
+                if "model_meta" not in patch:
+                    existing_meta = cfg.get("model_meta")
+                    if (
+                        isinstance(existing_meta, dict)
+                        and str(existing_meta.get("model_id") or "").strip().lower() != model.lower()
+                    ):
+                        cfg["model_meta"] = None
+                if "gguf_file" not in patch:
+                    cfg["gguf_file"] = ""
+                if "gguf_quant" not in patch:
+                    cfg["gguf_quant"] = ""
 
         if "gguf_file" in patch:
             raw_gguf = "" if patch["gguf_file"] is None else str(patch["gguf_file"]).strip()
@@ -2060,9 +804,9 @@ class ColabEngineController:
                 cfg["model_meta"] = None
             else:
                 try:
-                    encoded_meta = json.dumps(raw_meta)
+                    encoded_meta = json.dumps(raw_meta, allow_nan=False)
                 except (TypeError, ValueError) as exc:
-                    raise ValueError("model_meta must be JSON-serializable") from exc
+                    raise ValueError("model_meta must be finite JSON-serializable") from exc
                 if len(encoded_meta.encode("utf-8")) > MAX_MODEL_META_BYTES:
                     raise ValueError(f"model_meta exceeds maximum size of {MAX_MODEL_META_BYTES} bytes")
                 cfg["model_meta"] = sanitize_model_meta(raw_meta)
@@ -2090,26 +834,50 @@ class ColabEngineController:
             ("local_port", 1024, 65535),
         ):
             if int_key in patch:
-                val = int(patch[int_key])
+                raw_int = patch[int_key]
+                if isinstance(raw_int, bool) or raw_int is None:
+                    raise ValueError(f"{int_key} must be an integer between {lo} and {hi}")
+                try:
+                    val = int(raw_int)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{int_key} must be an integer between {lo} and {hi}") from exc
                 if not (lo <= val <= hi):
                     raise ValueError(f"{int_key} must be between {lo} and {hi}")
                 cfg[int_key] = val
 
         if "min_cu_floor" in patch:
-            val_f = float(patch["min_cu_floor"])
-            if val_f < 0:
-                raise ValueError("min_cu_floor must be >= 0")
-            cfg["min_cu_floor"] = val_f
+            raw_floor = patch["min_cu_floor"]
+            if isinstance(raw_floor, bool) or raw_floor is None:
+                raise ValueError("min_cu_floor must be a finite number >= 0")
+            try:
+                val_f = float(raw_floor)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("min_cu_floor must be a finite number >= 0") from exc
+            if not math.isfinite(val_f) or val_f < 0 or val_f > 100000:
+                raise ValueError("min_cu_floor must be a finite number between 0 and 100000")
+            cfg["min_cu_floor"] = round(val_f, 2)
 
         if "max_session_hours" in patch:
-            val_h = float(patch["max_session_hours"])
-            if not (0.0 <= val_h <= 24.0):
+            raw_h = patch["max_session_hours"]
+            if isinstance(raw_h, bool) or raw_h is None:
+                raise ValueError("max_session_hours must be between 0 and 24")
+            try:
+                val_h = float(raw_h)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("max_session_hours must be between 0 and 24") from exc
+            if not math.isfinite(val_h) or not (0.0 <= val_h <= 24.0):
                 raise ValueError("max_session_hours must be between 0 and 24")
             cfg["max_session_hours"] = round(val_h, 2)
 
         if "max_session_cu_spend" in patch:
-            val_cu = float(patch["max_session_cu_spend"])
-            if not (0.0 <= val_cu <= 1000.0):
+            raw_cu = patch["max_session_cu_spend"]
+            if isinstance(raw_cu, bool) or raw_cu is None:
+                raise ValueError("max_session_cu_spend must be between 0 and 1000")
+            try:
+                val_cu = float(raw_cu)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("max_session_cu_spend must be between 0 and 1000") from exc
+            if not math.isfinite(val_cu) or not (0.0 <= val_cu <= 1000.0):
                 raise ValueError("max_session_cu_spend must be between 0 and 1000")
             cfg["max_session_cu_spend"] = round(val_cu, 2)
 
@@ -2130,11 +898,20 @@ class ColabEngineController:
             parsed = parse_and_validate_full_command(raw_cmd)
             cfg["engine"] = parsed["engine"]
             cfg["model"] = parsed["model"]
+            model_changed = parsed["model"].lower() != prev_model.lower()
             if parsed["engine"] == "llama_cpp":
                 if parsed["gguf_file"]:
                     cfg["gguf_file"] = parsed["gguf_file"]
-                elif parsed["model"].lower() != prev_model.lower():
+                    if model_changed and "gguf_quant" not in patch:
+                        cfg["gguf_quant"] = ""
+                elif model_changed:
                     cfg["gguf_file"] = ""
+                    cfg["gguf_quant"] = ""
+            elif model_changed:
+                if "gguf_file" not in patch:
+                    cfg["gguf_file"] = ""
+                if "gguf_quant" not in patch:
+                    cfg["gguf_quant"] = ""
             if parsed["served_model_name"]:
                 cfg["served_model_name"] = parsed["served_model_name"]
             if parsed["max_model_len"] is not None:
@@ -2146,7 +923,6 @@ class ColabEngineController:
                     cfg["auto_concurrency"] = False
             cfg[_extra_args_key_for_engine(parsed["engine"])] = parsed["extra_args"]
 
-            # Clear stale model_meta if launch_command switched models
             existing_meta = cfg.get("model_meta")
             if (
                 isinstance(existing_meta, dict)
@@ -2168,11 +944,12 @@ class ColabEngineController:
         allowed_gpu_pool = ALL_COLAB_GPUS if allow_mid else ALLOWED_GPUS
         if "gpu_chain" in patch:
             raw_chain = patch["gpu_chain"]
-            chain = (
-                [g.strip().upper() for g in raw_chain.split(",") if g.strip()]
-                if isinstance(raw_chain, str)
-                else [str(g).strip().upper() for g in raw_chain if str(g).strip()]
-            )
+            if isinstance(raw_chain, str):
+                chain = [g.strip().upper() for g in raw_chain.split(",") if g.strip()]
+            elif isinstance(raw_chain, (list, tuple)):
+                chain = [str(g).strip().upper() for g in raw_chain if str(g).strip()]
+            else:
+                raise ValueError("gpu_chain must be a list of GPU names")
             if not chain or any(g not in allowed_gpu_pool for g in chain):
                 if allow_mid:
                     raise ValueError(f"Allowed Colab GPUs: {ALL_COLAB_GPUS}")
@@ -2185,11 +962,25 @@ class ColabEngineController:
         if cfg["engine"] == "llama_cpp" and int(cfg["max_num_seqs"]) > 32:
             cfg["max_num_seqs"] = 32
 
+        # Precompute auto-concurrency on the candidate so DB and memory stay identical
+        if cfg.get("auto_concurrency", True):
+            rec = self._compute_concurrency_for_cfg(cfg)
+            if rec.get("known") and rec.get("recommended_seqs") is not None:
+                cfg["max_num_seqs"] = int(rec["recommended_seqs"])
+        return cfg
+
+    def commit_validated_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Swap in an already-validated config dict and recompute concurrency."""
         with self.lock:
-            self.config = cfg
+            self.config = dict(cfg)
+            self._config_version += 1
         self._recompute_concurrency()
         with self.lock:
             return dict(self.config)
+
+    def validate_and_update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.validate_config_patch(patch)
+        return self.commit_validated_config(cfg)
 
     def record_activity(self, now: float | None = None) -> None:
         ts = float(now if now is not None else time.time())
@@ -2224,11 +1015,10 @@ class ColabEngineController:
                 "vllm_ready": False,
                 "vllm_pid": None,
                 "models": [],
-                "cf_alive": False,
-                "cf_pid": None,
                 "log_tail": "",
-                "cf_log_tail": "",
             }
+            self._deploy_pending_readiness = False
+            self._remote_version += 1
 
     def _enrich_usage_runway_locked(self) -> None:
         """Keep Compute Runway accurate right on VM launch and cleanly idle on stop (must hold self.lock)."""
@@ -2286,15 +1076,21 @@ class ColabEngineController:
                     switched_vm = self._tracked_session_endpoint is not None
                     self._reset_session_telemetry_locked(clear_remote=switched_vm)
                     self._tracked_session_endpoint = ep
-                    self._session_started_ts = (
-                        ts - float(vm_uptime) if (vm_uptime and float(vm_uptime) > 0 and not switched_vm) else ts
-                    )
+                    if vm_uptime and float(vm_uptime) > 0 and not switched_vm:
+                        self._session_started_ts = ts - float(vm_uptime)
+                        self._session_uptime_synced = True
+                    else:
+                        self._session_started_ts = ts
+                        self._session_uptime_synced = False
                     self._session_start_cu = float(cur_cu) if cur_cu is not None else None
                     self._last_active_ts = ts
                 if self._session_start_cu is None and cur_cu is not None:
                     self._session_start_cu = float(cur_cu)
                 if self._session_started_ts is None:
                     self._session_started_ts = ts
+                if not self._session_uptime_synced and vm_uptime is not None and float(vm_uptime) > 0:
+                    self._session_started_ts = min(self._session_started_ts, ts - float(vm_uptime))
+                    self._session_uptime_synced = True
                 if self._last_active_ts is None:
                     self._last_active_ts = ts
 
@@ -2322,6 +1118,7 @@ class ColabEngineController:
                 had_tracked = self._tracked_session_endpoint is not None
                 self._tracked_session_endpoint = None
                 self._session_started_ts = None
+                self._session_uptime_synced = False
                 self._session_start_cu = None
                 self._last_active_ts = None
                 if had_tracked:
@@ -2342,18 +1139,26 @@ class ColabEngineController:
             return dict(cg)
 
     def evaluate_cost_guard(self, now: float | None = None) -> str | None:
-        """Stop the active session if enabled idle, duration, or per-session CU spend caps trigger."""
+        """Stop the active session if enabled idle, duration, per-session CU spend, or CU floor caps trigger."""
         cg = self._sync_cost_guard_tracking(now=now)
         with self.lock:
             cfg = dict(self.config)
             sess_name = str(cfg.get("session_name") or "")
             sessions = list(self.state.get("sessions") or [])
             has_active = any(s.get("name") == sess_name for s in sessions)
+            balance_cu = (self.state.get("usage") or {}).get("balance_cu")
         if not has_active:
             return None
 
         reason: str | None = None
-        if cfg.get("idle_stop_enabled") and cg["idle_minutes"] >= float(cfg.get("idle_stop_minutes", 30)):
+        stop_phase = "stopped_cost_guard"
+        if cfg.get("auto_stop_on_floor") and balance_cu is not None and float(balance_cu) < float(cfg.get("min_cu_floor", 15.0)):
+            reason = (
+                f"Low Compute Unit floor reached ({float(balance_cu):.2f} CU < "
+                f"{float(cfg.get('min_cu_floor', 15.0)):g} CU floor)"
+            )
+            stop_phase = "paused_low_cu"
+        elif cfg.get("idle_stop_enabled") and cg["idle_minutes"] >= float(cfg.get("idle_stop_minutes", 30)):
             reason = f"Idle auto-stop triggered ({cg['idle_minutes']:.1f}m >= {int(cfg['idle_stop_minutes'])}m idle)"
         elif float(cfg.get("max_session_hours", 0.0)) > 0 and cg["session_hours"] >= float(cfg["max_session_hours"]):
             reason = f"Max session duration reached ({cg['session_hours']:.2f}h >= {float(cfg['max_session_hours']):g}h)"
@@ -2372,10 +1177,58 @@ class ColabEngineController:
         self.stop_remote_session(sess_name)
         with self.lock:
             self.state["auto_enabled"] = False
-            self.state["phase"] = "stopped_cost_guard"
+            self.state["phase"] = stop_phase
             self.state["next_retry_ts"] = None
             self.state["cost_guard"]["last_trigger_reason"] = reason
         return reason
+
+    @staticmethod
+    def _copy_state_for_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+        """Produce an isolated shallow/nested copy of state without json serialize/deserialize."""
+        remote = state.get("remote") or {}
+        gpu_avail = state.get("gpu_availability") or {}
+        tunnel = state.get("tunnel") or {}
+        return {
+            "auto_enabled": bool(state.get("auto_enabled", False)),
+            "phase": state.get("phase"),
+            "last_check_ts": state.get("last_check_ts"),
+            "next_retry_ts": state.get("next_retry_ts"),
+            "assign_attempts": int(state.get("assign_attempts") or 0),
+            "account": dict(state.get("account") or {}),
+            "colab_tos_required": bool(state.get("colab_tos_required", False)),
+            "colab_tos_detail": state.get("colab_tos_detail"),
+            "gpu_availability": {
+                **gpu_avail,
+                "eligible_gpus": list(gpu_avail.get("eligible_gpus") or []),
+                "supported_gpus": dict(gpu_avail.get("supported_gpus") or {}),
+                "all_gpus": dict(gpu_avail.get("all_gpus") or {}),
+            },
+            "usage": dict(state.get("usage") or {}),
+            "sessions": [dict(s) for s in (state.get("sessions") or [])],
+            "region": state.get("region"),
+            "token_speed": dict(state.get("token_speed") or {}),
+            "cost_guard": dict(state.get("cost_guard") or {}),
+            "keepalive": dict(state.get("keepalive") or {}),
+            "remote": {
+                "gpu": dict(remote["gpu"]) if isinstance(remote.get("gpu"), dict) else remote.get("gpu"),
+                "vm": dict(remote.get("vm") or {}),
+                "vllm_alive": bool(remote.get("vllm_alive", False)),
+                "vllm_ready": bool(remote.get("vllm_ready", False)),
+                "vllm_pid": remote.get("vllm_pid"),
+                "models": list(remote.get("models") or []),
+                "log_tail": str(remote.get("log_tail") or ""),
+                **({k: v for k, v in remote.items() if k not in ("gpu", "vm", "vllm_alive", "vllm_ready", "vllm_pid", "models", "log_tail")}),
+            },
+            "telemetry_history": [dict(pt) for pt in (state.get("telemetry_history") or [])],
+            "tunnel": {
+                **tunnel,
+                "bind_hosts": list(tunnel.get("bind_hosts") or ["127.0.0.1"]),
+            },
+            "oauth_flow": dict(state.get("oauth_flow") or {}),
+            "engine_stopped_by_user": bool(state.get("engine_stopped_by_user", False)),
+            "events": [dict(e) for e in (state.get("events") or [])],
+            "last_error": state.get("last_error"),
+        }
 
     def snapshot(self) -> dict[str, Any]:
         self._refresh_tunnel_status()
@@ -2386,63 +1239,122 @@ class ColabEngineController:
         launch_preview = self.get_launch_command_preview(concurrency)
         with self.lock:
             self.state["gpu_availability"] = gpu_avail
-            return {
-                "colab_installed": Path(self.colab_bin).exists(),
-                "locked_precision": LOCKED_PRECISION,
-                "curated_models": CURATED_MODELS,
-                "concurrency": concurrency,
-                "launch_command_preview": launch_preview,
-                "allowed_launch_args": get_allowed_args_schema(),
-                "env": self.env_status(),
-                "config": dict(self.config),
-                "state": json.loads(json.dumps(self.state)),
-            }
+            cfg_copy = dict(self.config)
+            if isinstance(cfg_copy.get("gpu_chain"), list):
+                cfg_copy["gpu_chain"] = list(cfg_copy["gpu_chain"])
+            state_copy = self._copy_state_for_snapshot(self.state)
+            env_copy = self.env_status()
+            colab_installed = self._colab_installed
+        return {
+            "colab_installed": colab_installed,
+            "locked_precision": LOCKED_PRECISION,
+            "curated_models": CURATED_MODELS,
+            "concurrency": concurrency,
+            "launch_command_preview": launch_preview,
+            "allowed_launch_args": get_allowed_args_schema(),
+            "env": env_copy,
+            "config": cfg_copy,
+            "state": state_copy,
+        }
 
     def _scrub_colab_cli_history(self) -> None:
-        """Best-effort scrub of local colab-cli history JSONL entries that may contain API secrets."""
+        """Atomic, locked best-effort scrub of local colab-cli history JSONL entries containing secrets."""
+        with self._history_scrub_lock:
+            with self.lock:
+                ev = dict(self.env_vars)
+            secret_markers = ["VLLM_API_KEY", "SGLANG_API_KEY", "LLAMA_API_KEY", "HF_TOKEN", "PROBE_KEY"]
+            for key_name in ("VLLM_API_KEY", "HF_TOKEN"):
+                val = (ev.get(key_name) or "").strip()
+                if len(val) >= 6:
+                    secret_markers.append(val)
+
+            candidate_dirs = [Path.home() / ".config" / "colab-cli" / "history"]
+            xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+            if xdg_cfg:
+                xdg_hist = Path(xdg_cfg) / "colab-cli" / "history"
+                if xdg_hist not in candidate_dirs:
+                    candidate_dirs.append(xdg_hist)
+
+            for hist_dir in candidate_dirs:
+                if not hist_dir.is_dir():
+                    continue
+                with contextlib.suppress(OSError):
+                    for entry in hist_dir.iterdir():
+                        if not entry.is_file() or entry.suffix not in (".jsonl", ".json", ".log"):
+                            continue
+                        tmp_path: Path | None = None
+                        try:
+                            raw_lines = entry.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                            kept = [
+                                ln for ln in raw_lines if not any(marker in ln for marker in secret_markers)
+                            ]
+                            if len(kept) != len(raw_lines):
+                                tmp_path = entry.parent / f".{entry.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+                                fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                                    fh.write("".join(kept))
+                                    fh.flush()
+                                    os.fsync(fh.fileno())
+                                os.replace(tmp_path, entry)
+                                tmp_path = None
+                                with contextlib.suppress(OSError):
+                                    os.chmod(entry, 0o600)
+                        except OSError:
+                            if tmp_path is not None:
+                                with contextlib.suppress(OSError):
+                                    tmp_path.unlink()
+                            continue
+
+    def _build_subprocess_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        """Build a minimal allowlisted environment for child processes (never leaks DB/app/API secrets)."""
+        env: dict[str, str] = {}
+        for key in _SUBPROCESS_ENV_ALLOWLIST:
+            val = os.environ.get(key)
+            if val is not None and val != "":
+                env[key] = val
+
+        # Forward AUTH_SECRET strictly as fallback when EncryptedFileKeyring is active and KEYRING_ENCRYPTION_KEY is unset.
+        if (
+            not env.get("KEYRING_ENCRYPTION_KEY")
+            and env.get("PYTHON_KEYRING_BACKEND") == "backend.colab_keyring.EncryptedFileKeyring"
+        ):
+            auth_secret = os.environ.get("AUTH_SECRET", "").strip()
+            if auth_secret:
+                env["AUTH_SECRET"] = auth_secret
+
         with self.lock:
-            ev = dict(self.env_vars)
-        secret_markers = ["VLLM_API_KEY", "SGLANG_API_KEY", "LLAMA_API_KEY", "HF_TOKEN", "PROBE_KEY"]
-        for key_name in ("VLLM_API_KEY", "HF_TOKEN"):
-            val = (ev.get(key_name) or "").strip()
-            if len(val) >= 6:
-                secret_markers.append(val)
+            colab_auth = self.env_vars.get("COLAB_AUTH", "")
+        if colab_auth in ("oauth2", "adc"):
+            env["COLAB_AUTH"] = colab_auth
 
-        candidate_dirs = [Path.home() / ".config" / "colab-cli" / "history"]
-        xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
-        if xdg_cfg:
-            xdg_hist = Path(xdg_cfg) / "colab-cli" / "history"
-            if xdg_hist not in candidate_dirs:
-                candidate_dirs.append(xdg_hist)
+        # Ensure console scripts (e.g. /opt/venv/bin/colab) can import backend.colab_keyring.EncryptedFileKeyring
+        base_str = str(BASE_DIR)
+        existing_py = env.get("PYTHONPATH", "")
+        py_parts = [p for p in existing_py.split(os.pathsep) if p]
+        if base_str not in py_parts:
+            py_parts.insert(0, base_str)
+        env["PYTHONPATH"] = os.pathsep.join(py_parts)
 
-        for hist_dir in candidate_dirs:
-            if not hist_dir.is_dir():
-                continue
-            with contextlib.suppress(OSError):
-                for entry in hist_dir.iterdir():
-                    if not entry.is_file() or entry.suffix not in (".jsonl", ".json", ".log"):
-                        continue
-                    try:
-                        raw_lines = entry.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-                        kept = [
-                            ln for ln in raw_lines if not any(marker in ln for marker in secret_markers)
-                        ]
-                        if len(kept) != len(raw_lines):
-                            entry.write_text("".join(kept), encoding="utf-8")
-                            with contextlib.suppress(OSError):
-                                os.chmod(entry, 0o600)
-                    except OSError:
-                        continue
+        if extra:
+            for k, v in extra.items():
+                if v is not None:
+                    env[k] = str(v)
+        return env
 
     def _run_colab(
         self,
         args: list[str],
         stdin_text: str | None = None,
         timeout: int = 90,
+        *,
+        raise_on_timeout: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        env = os.environ.copy()
-        env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
-        env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", str(timeout))
+        env = self._build_subprocess_env(
+            {
+                "COLAB_CLI_ASSIGN_RETRIES": os.environ.get("COLAB_CLI_ASSIGN_RETRIES", "0"),
+                "COLAB_CLI_REQUEST_TIMEOUT": str(timeout),
+            }
+        )
         with self.lock:
             colab_auth = self.env_vars.get("COLAB_AUTH", "")
         full_cmd = [self.colab_bin]
@@ -2467,6 +1379,16 @@ class ColabEngineController:
                 timeout=timeout + 15,
                 env=env,
             )
+        except subprocess.TimeoutExpired:
+            if raise_on_timeout:
+                raise
+            cmd_label = args[0] if args else "colab"
+            self.log(f"colab {cmd_label} timed out after {timeout}s.", "warn")
+            return subprocess.CompletedProcess(full_cmd, 124, "", f"colab {cmd_label} timed out after {timeout}s")
+        except OSError as exc:
+            cmd_label = args[0] if args else "colab"
+            self.log(f"colab {cmd_label} execution error: {exc}", "warn")
+            return subprocess.CompletedProcess(full_cmd, 127, "", str(exc))
         finally:
             if args and args[0] == "exec":
                 with contextlib.suppress(Exception):
@@ -2485,9 +1407,63 @@ class ColabEngineController:
 
     def _get_colab_keyring(self):
         """Return the active keyring backend matching colab_cli's storage format."""
-        if os.environ.get("PYTHON_KEYRING_BACKEND") == "keyrings.alt.file.PlaintextKeyring":
+        backend_spec = (os.environ.get("PYTHON_KEYRING_BACKEND") or "").strip()
+        if backend_spec == "backend.colab_keyring.EncryptedFileKeyring":
+            return EncryptedFileKeyring()
+        if backend_spec == "keyrings.alt.file.PlaintextKeyring":
             return PlaintextKeyring()
         return keyring.get_keyring()
+
+    def _read_stored_oauth_token_json(self) -> str | None:
+        token_json: str | None = None
+        try:
+            kr = self._get_colab_keyring()
+            token_json = kr.get_password(COLAB_KEYRING_SERVICE, COLAB_KEYRING_USERNAME)
+        except Exception:
+            token_json = None
+
+        if not token_json:
+            legacy_dir = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "colab-cli"
+            legacy_token = legacy_dir / "token.json"
+            if legacy_token.is_file():
+                with contextlib.suppress(OSError):
+                    token_json = legacy_token.read_text(encoding="utf-8")
+        return token_json
+
+    def _revoke_google_oauth_tokens(self, token_json: str | None) -> bool:
+        """Best-effort revoke stored Google OAuth2 refresh/access token upstream before local deletion."""
+        if not token_json:
+            return False
+        try:
+            data = json.loads(token_json)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+
+        candidates: list[str] = []
+        for field in ("refresh_token", "token", "access_token"):
+            val = str(data.get(field) or "").strip()
+            if val and val not in candidates:
+                candidates.append(val)
+        if not candidates:
+            return False
+
+        for tok in candidates:
+            try:
+                resp = httpx.post(
+                    GOOGLE_REVOKE_URL,
+                    data={"token": tok},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    timeout=8.0,
+                    follow_redirects=False,
+                )
+                if resp.status_code == 200:
+                    return True
+            except Exception as exc:
+                self.log(f"Google OAuth token revocation request failed (continuing local disconnect): {exc}", "warn")
+                return False
+        return False
 
     @staticmethod
     def _ensure_secure_keyring_file(file_path: str | None) -> None:
@@ -2657,6 +1633,7 @@ class ColabEngineController:
         """Obtain a valid Google OAuth2 access token without blocking on interactive login."""
         with self.lock:
             colab_auth = self.env_vars.get("COLAB_AUTH", "")
+            start_auth_epoch = self._auth_epoch
 
         if colab_auth == "adc":
             try:
@@ -2670,20 +1647,7 @@ class ColabEngineController:
             except Exception:
                 return None
 
-        token_json: str | None = None
-        try:
-            kr = self._get_colab_keyring()
-            token_json = kr.get_password(COLAB_KEYRING_SERVICE, COLAB_KEYRING_USERNAME)
-        except Exception:
-            token_json = None
-
-        if not token_json:
-            legacy_dir = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "colab-cli"
-            legacy_token = legacy_dir / "token.json"
-            if legacy_token.is_file():
-                with contextlib.suppress(OSError):
-                    token_json = legacy_token.read_text(encoding="utf-8")
-
+        token_json = self._read_stored_oauth_token_json()
         if not token_json:
             return None
 
@@ -2697,8 +1661,13 @@ class ColabEngineController:
                 from google.auth.transport.requests import Request as GoogleAuthRequest
 
                 creds.refresh(GoogleAuthRequest())
-                with contextlib.suppress(Exception):
-                    self._save_oauth_token_to_keyring(creds.to_json())
+                with self._auth_lock:
+                    with self.lock:
+                        same_epoch = self._auth_epoch == start_auth_epoch
+                    if not same_epoch:
+                        return None
+                    with contextlib.suppress(Exception):
+                        self._save_oauth_token_to_keyring(creds.to_json())
             except Exception:
                 return None
 
@@ -2785,6 +1754,7 @@ class ColabEngineController:
     def refresh_gpu_availability(self, force: bool = False) -> dict[str, Any]:
         """Refresh and cache the authenticated Google Colab account's GPU eligibility."""
         with self.lock:
+            start_auth_epoch = self._auth_epoch
             account_email = str((self.state.get("account") or {}).get("email") or "").strip()
             is_adc = self.env_vars.get("COLAB_AUTH", "") == "adc"
             cur = dict(self.state.get("gpu_availability") or {})
@@ -2799,24 +1769,27 @@ class ColabEngineController:
                 eligible_gpus_known=False,
             )
             with self.lock:
-                self.state["gpu_availability"] = avail
-                self._last_gpu_avail_ts = 0.0
+                if self._auth_epoch == start_auth_epoch:
+                    self.state["gpu_availability"] = avail
+                    self._last_gpu_avail_ts = 0.0
             return avail
 
         now = time.time()
         if not force and cur.get("checked") and (now - last_ts) < 300:
             avail = self.get_gpu_availability()
             with self.lock:
-                self.state["gpu_availability"] = avail
+                if self._auth_epoch == start_auth_epoch:
+                    self.state["gpu_availability"] = avail
             return avail
 
         raw_info = self._fetch_colab_user_info()
         if isinstance(raw_info, dict):
             parsed = parse_colab_gpu_eligibility(raw_info)
-            if parsed.get("balance_cu") is not None:
-                with self.lock:
-                    if self.state["usage"].get("balance_cu") is None:
-                        self.state["usage"]["balance_cu"] = parsed["balance_cu"]
+            with self.lock:
+                if self._auth_epoch != start_auth_epoch:
+                    return self.get_gpu_availability()
+                if parsed.get("balance_cu") is not None and self.state["usage"].get("balance_cu") is None:
+                    self.state["usage"]["balance_cu"] = parsed["balance_cu"]
             avail = self._build_gpu_availability(
                 checked=bool(parsed["eligible_gpus_known"]),
                 subscription_tier=parsed["subscription_tier"],
@@ -2824,6 +1797,8 @@ class ColabEngineController:
                 eligible_gpus_known=bool(parsed["eligible_gpus_known"]),
             )
             with self.lock:
+                if self._auth_epoch != start_auth_epoch:
+                    return self.get_gpu_availability()
                 self.state["gpu_availability"] = avail
                 self._last_gpu_avail_ts = now
             return avail
@@ -2835,7 +1810,8 @@ class ColabEngineController:
             eligible_gpus_known=bool(cur.get("checked", False)),
         )
         with self.lock:
-            self.state["gpu_availability"] = avail
+            if self._auth_epoch == start_auth_epoch:
+                self.state["gpu_availability"] = avail
         return avail
 
     def _has_stored_oauth_token(self) -> bool:
@@ -3086,7 +2062,10 @@ class ColabEngineController:
                 scopes=granted_scopes,
                 expiry=expiry,
             )
-            self._save_oauth_token_to_keyring(creds.to_json())
+            with self._auth_lock:
+                self._save_oauth_token_to_keyring(creds.to_json())
+                with self.lock:
+                    self._auth_epoch += 1
         except ValueError as exc:
             with self.lock:
                 self.state["oauth_flow"] = {
@@ -3126,7 +2105,7 @@ class ColabEngineController:
         self._clear_tos_required()
 
         self.log(f"Connected Google Colab account ({verified_email}).")
-        self.refresh_colab_status(include_probe=False)
+        self.refresh_colab_status(include_probe=False, must_run=True)
         return {"ok": True, "email": verified_email, "auth_provider": "oauth2"}
 
     def _refresh_live_runtime_state(self) -> tuple[list[dict[str, str]], int]:
@@ -3168,6 +2147,37 @@ class ColabEngineController:
         confirm_phrase: str = "",
     ) -> dict[str, Any]:
         """Clear stored Google Colab OAuth2 credentials with runtime-aware billing safety checks."""
+        if not self.provision_lock.acquire(timeout=30.0):
+            raise ColabDisconnectBlockedError(
+                "A GPU provisioning operation is currently in progress; wait for it to finish before disconnecting.",
+                code="OPERATION_IN_PROGRESS",
+                status_code=409,
+            )
+        try:
+            if not self.deploy_lock.acquire(timeout=30.0):
+                raise ColabDisconnectBlockedError(
+                    "An engine deployment is currently in progress; wait for it to finish before disconnecting.",
+                    code="OPERATION_IN_PROGRESS",
+                    status_code=409,
+                )
+            try:
+                return self._disconnect_colab_account_locked(
+                    stop_runtimes_first=stop_runtimes_first,
+                    force_keep_running=force_keep_running,
+                    confirm_phrase=confirm_phrase,
+                )
+            finally:
+                self.deploy_lock.release()
+        finally:
+            self.provision_lock.release()
+
+    def _disconnect_colab_account_locked(
+        self,
+        *,
+        stop_runtimes_first: bool = False,
+        force_keep_running: bool = False,
+        confirm_phrase: str = "",
+    ) -> dict[str, Any]:
         active_sessions, active_assignments = self._refresh_live_runtime_state()
         has_active = len(active_sessions) > 0 or active_assignments > 0
         stopped_targets: list[str] = []
@@ -3221,7 +2231,7 @@ class ColabEngineController:
                         self.log(f"Failed stopping active Colab sessions: {exc}", "error")
 
                 try:
-                    self.refresh_colab_status(include_probe=False)
+                    self.refresh_colab_status(include_probe=False, must_run=True)
                 except Exception as exc:
                     stop_errors.append(f"verify: {exc}")
                     self.log(f"Post-stop verification failed before disconnect: {exc}", "error")
@@ -3267,16 +2277,27 @@ class ColabEngineController:
                 self.state["phase"] = "idle"
             self.stop_tunnel()
 
-        with self.lock:
-            prev_email = (self.state.get("account") or {}).get("email")
-            self._pending_oauth = None
-            self.state["oauth_flow"] = {
-                "pending": False,
-                "auth_url": None,
-                "error": None,
-            }
+        stored_token_json = self._read_stored_oauth_token_json()
 
-        removed = self._delete_oauth_token_from_keyring()
+        with self._auth_lock:
+            with self.lock:
+                self._auth_epoch += 1
+                self._session_epoch += 1
+                prev_email = (self.state.get("account") or {}).get("email")
+                self._pending_oauth = None
+                self.state["oauth_flow"] = {
+                    "pending": False,
+                    "auth_url": None,
+                    "error": None,
+                }
+
+        # Best-effort revoke OAuth token with Google before wiping local keyring storage
+        revoked = self._revoke_google_oauth_tokens(stored_token_json)
+
+        with self._auth_lock:
+            removed = self._delete_oauth_token_from_keyring()
+
+        self._clear_session_known_hosts()
 
         with self.lock:
             self.state["account"] = {}
@@ -3305,6 +2326,12 @@ class ColabEngineController:
             }
             self.state["sessions"] = []
             self._tracked_session_endpoint = None
+            self._session_started_ts = None
+            self._session_uptime_synced = False
+            self._session_start_cu = None
+            self._last_active_ts = None
+            self._deploy_pending_readiness = False
+            self._consecutive_deploy_failures = 0
             self._reset_session_telemetry_locked(clear_remote=True)
 
         if forced_with_active:
@@ -3324,6 +2351,7 @@ class ColabEngineController:
             "ok": True,
             "disconnected": True,
             "removed_token": removed,
+            "revoked_token": revoked,
             "previous_email": prev_email,
             "stopped_sessions": stopped_targets,
             "forced_with_active_runtimes": forced_with_active,
@@ -3371,7 +2399,13 @@ class ColabEngineController:
             "print('ADOPTED:' + match.endpoint + ':' + (kid or 'new'))\n"
         )
         try:
-            cp = subprocess.run([self._colab_python_bin(), "-c", script], text=True, capture_output=True, timeout=30)
+            cp = subprocess.run(
+                [self._colab_python_bin(), "-c", script],
+                text=True,
+                capture_output=True,
+                timeout=30,
+                env=self._build_subprocess_env(),
+            )
             if cp.returncode == 0 and "ADOPTED:" in cp.stdout:
                 self.log(f"Adopted Colab runtime {endpoint} as '{sess_name}'.")
                 return True
@@ -3379,19 +2413,41 @@ class ColabEngineController:
             self.log(f"Adopt {endpoint} error: {exc}", "warn")
         return False
 
-    def refresh_colab_status(self, include_probe: bool = True, force_check: bool = False) -> None:
+    def refresh_colab_status(
+        self,
+        include_probe: bool = True,
+        force_check: bool = False,
+        *,
+        must_run: bool = False,
+    ) -> None:
+        if not self._refresh_lock.acquire(blocking=must_run):
+            return
+        try:
+            self._refresh_colab_status_locked(include_probe=include_probe, force_check=force_check)
+        finally:
+            self._refresh_lock.release()
+
+    def _refresh_colab_status_locked(self, *, include_probe: bool = True, force_check: bool = False) -> None:
+        self._colab_installed = Path(self.colab_bin).exists()
         self.reload_env(quiet=True)
+        with self.lock:
+            start_auth_epoch = self._auth_epoch
         if force_check:
             self._clear_tos_required()
         now = time.time()
         if force_check or now - self._last_whoami_ts > 300:
             who = self._run_colab(["whoami"], timeout=20)
             if who.returncode == 0:
+                parsed_who = parse_whoami_output(who.stdout)
                 with self.lock:
-                    self.state["account"] = parse_whoami_output(who.stdout)
+                    if self._auth_epoch != start_auth_epoch:
+                        return
+                    self.state["account"] = parsed_who
                 self._last_whoami_ts = now
             elif not self._has_stored_oauth_token() and self.env_vars.get("COLAB_AUTH", "") != "adc":
                 with self.lock:
+                    if self._auth_epoch != start_auth_epoch:
+                        return
                     self.state["account"] = {}
 
         usage_cp = self._run_colab(["usage"], timeout=25)
@@ -3412,11 +2468,14 @@ class ColabEngineController:
             self._clear_tos_required()
 
         with self.lock:
+            if self._auth_epoch != start_auth_epoch:
+                return
             self.state["last_check_ts"] = int(now)
             if usage is not None:
                 self.state["usage"] = usage
             if sessions is not None:
                 self.state["sessions"] = sessions
+                self._remote_version += 1
             target_name = self.config["session_name"]
             target = next((s for s in self.state["sessions"] if s.get("name") == target_name), None)
 
@@ -3427,18 +2486,50 @@ class ColabEngineController:
             self._probe_and_keepalive(target_name)
         elif not target:
             self.stop_tunnel()
+            self._clear_session_known_hosts(target_name)
             with self.lock:
+                if self._auth_epoch != start_auth_epoch:
+                    return
                 self._reset_session_telemetry_locked(clear_remote=True)
                 self._enrich_usage_runway_locked()
                 if (
                     not self.state["auto_enabled"]
                     and not self.state.get("colab_tos_required")
-                    and self.state.get("phase") != "stopped_cost_guard"
+                    and self.state.get("phase") not in ("stopped_cost_guard", "paused_low_cu")
                 ):
                     self.state["phase"] = "idle"
         self.refresh_gpu_availability(force=force_check)
         self._sync_cost_guard_tracking()
         self._recompute_concurrency()
+
+    def _probe_local_tunnel_models(self) -> list[str]:
+        """Query /v1/models over the local loopback SSH tunnel so VLLM_API_KEY never enters remote IPython."""
+        target = self.get_chat_proxy_target()
+        if not target.get("running") or not target.get("port"):
+            return []
+        headers = {"Accept": "application/json"}
+        api_key = str(target.get("api_key") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            resp = httpx.get(
+                f"http://127.0.0.1:{int(target['port'])}/v1/models",
+                headers=headers,
+                timeout=2.5,
+                follow_redirects=False,
+                trust_env=False,
+            )
+            if resp.status_code == 200 and len(resp.content) <= 262144:
+                payload = resp.json()
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    return [
+                        str(m.get("id") or "")
+                        for m in payload["data"]
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+        except Exception:
+            pass
+        return []
 
     def _probe_and_keepalive(self, session_name: str) -> dict[str, Any] | None:
         if not self.probe_lock.acquire(blocking=False):
@@ -3446,23 +2537,50 @@ class ColabEngineController:
         try:
             t0 = time.monotonic()
             with self.lock:
-                vllm_key = self.env_vars.get("VLLM_API_KEY", "")
+                start_auth_epoch = self._auth_epoch
             cp = self._run_colab(
                 ["exec", "-s", session_name, "--timeout", "30"],
-                stdin_text=build_remote_probe_code(vllm_key),
+                stdin_text=build_remote_probe_code(),
                 timeout=45,
+                raise_on_timeout=True,
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
         except subprocess.TimeoutExpired:
             with self.lock:
                 self.state["keepalive"]["status"] = "busy_compiling"
             return None
+        except OSError as exc:
+            self.log(f"Probe failed to execute colab CLI: {exc}", "warn")
+            with self.lock:
+                self.state["keepalive"]["status"] = "degraded"
+            return None
         finally:
             self.probe_lock.release()
 
-        for line in cp.stdout.splitlines():
+        for line in (cp.stdout or "").splitlines():
             if line.startswith("COLAB_PROBE_JSON:"):
-                data = json.loads(line.split("COLAB_PROBE_JSON:", 1)[1])
+                raw_json = line.split("COLAB_PROBE_JSON:", 1)[1]
+                try:
+                    data = json.loads(raw_json)
+                except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                    self.log(f"Malformed probe telemetry JSON ignored: {exc}", "warn")
+                    with self.lock:
+                        self.state["keepalive"]["status"] = "degraded"
+                    return None
+                if not isinstance(data, dict):
+                    with self.lock:
+                        self.state["keepalive"]["status"] = "degraded"
+                    return None
+
+                if "log_tail" in data:
+                    data["log_tail"] = self._scrub_secrets(str(data.get("log_tail") or ""))
+                if "gpu_error" in data and data["gpu_error"]:
+                    data["gpu_error"] = self._scrub_secrets(str(data["gpu_error"]))
+                if data.get("vllm_ready") and not data.get("models"):
+                    tunnel_models = self._probe_local_tunnel_models()
+                    if tunnel_models:
+                        data["models"] = tunnel_models
+
                 gpu = data.get("gpu") or {}
                 vm = data.get("vm") or {}
                 vram_pct = round((gpu.get("mem_used_mib", 0.0) / max(1.0, gpu.get("mem_total_mib", 1.0))) * 100.0, 1) if gpu else 0.0
@@ -3476,11 +2594,15 @@ class ColabEngineController:
                     "temp_c": round(float(gpu.get("temp_c", 0.0)), 1) if gpu else 0.0,
                     "ping_ms": elapsed_ms,
                 }
+                crash_log: tuple[str, str] | None = None
                 with self.lock:
+                    if self._auth_epoch != start_auth_epoch:
+                        return None
                     if not any(s.get("name") == session_name for s in (self.state.get("sessions") or [])):
                         return None
                     prev_ready = bool((self.state.get("remote") or {}).get("vllm_ready"))
                     self.state["remote"] = data
+                    self._remote_version += 1
                     self.state["keepalive"] = {
                         "last_ping_ts": int(time.time()),
                         "ping_count": int(self.state["keepalive"].get("ping_count", 0)) + 1,
@@ -3492,14 +2614,41 @@ class ColabEngineController:
                     if now_ready:
                         self.state["phase"] = "serving"
                         self.state["engine_stopped_by_user"] = False
+                        self._consecutive_deploy_failures = 0
+                        self._deploy_pending_readiness = False
+                        self.state["next_retry_ts"] = None
+                        self.state["last_error"] = None
                     elif data.get("vllm_alive"):
                         self.state["phase"] = "loading_model"
+                    elif self._deploy_pending_readiness and not self.state.get("engine_stopped_by_user"):
+                        self._deploy_pending_readiness = False
+                        self._consecutive_deploy_failures += 1
+                        fails = self._consecutive_deploy_failures
+                        if fails >= 3:
+                            self.state["auto_enabled"] = False
+                            self.state["next_retry_ts"] = None
+                            self.state["phase"] = "deploy_failed"
+                            crash_log = (
+                                f"Paused auto-deploy after {fails} consecutive engine crashes before readiness. "
+                                "Inspect logs in Telemetry & GPU or adjust settings, then retry.",
+                                "warn",
+                            )
+                        else:
+                            wait_s = min(300, 20 * (2 ** (fails - 1)))
+                            self.state["next_retry_ts"] = int(time.time() + wait_s)
+                            self.state["phase"] = "deploy_failed"
+                            crash_log = (
+                                f"Inference engine exited before becoming ready (attempt {fails}/3); backing off {wait_s}s.",
+                                "error",
+                            )
                     elif self.state.get("phase") in ("serving", "loading_model"):
                         self.state["phase"] = (
                             "engine_stopped" if self.state.get("engine_stopped_by_user") else "idle"
                         )
                     if point["gpu_util_pct"] >= 5.0 or (now_ready and not prev_ready):
                         self._last_active_ts = time.time()
+                if crash_log is not None:
+                    self.log(crash_log[0], crash_log[1])
                 self._sync_cost_guard_tracking()
                 self._recompute_concurrency()
                 return data
@@ -3516,155 +2665,428 @@ class ColabEngineController:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=15,
+                env=self._build_subprocess_env(),
             )
+        with contextlib.suppress(OSError):
             os.chmod(key_path, 0o600)
         return key_path
+
+    def _known_hosts_path(self, session_name: str) -> Path:
+        safe_sess = re.sub(r"[^A-Za-z0-9_-]", "_", session_name or "default")[:64] or "default"
+        return self.state_dir / f"known_hosts_{safe_sess}"
+
+    def _clear_session_known_hosts(self, session_name: str | None = None) -> None:
+        if session_name:
+            with contextlib.suppress(OSError):
+                self._known_hosts_path(session_name).unlink(missing_ok=True)
+            return
+        with contextlib.suppress(OSError):
+            for entry in self.state_dir.glob("known_hosts_*"):
+                if entry.is_file():
+                    entry.unlink(missing_ok=True)
+
+    def _fetch_and_pin_ssh_host_key(self, session_name: str) -> tuple[Path, bool]:
+        """Pin the ephemeral Colab VM's SSH host key into a per-session mode-0600 known_hosts file."""
+        kh_path = self._known_hosts_path(session_name)
+        pinned_lines: list[str] = []
+        try:
+            cp = self._run_colab(
+                ["exec", "-s", session_name, "--timeout", "15"],
+                stdin_text=build_remote_ssh_host_key_probe_code(),
+                timeout=25,
+            )
+            if cp.returncode == 0 and cp.stdout:
+                for raw_line in cp.stdout.splitlines():
+                    if not raw_line.startswith("COLAB_SSH_HOST_KEY:"):
+                        continue
+                    candidate = raw_line.split("COLAB_SSH_HOST_KEY:", 1)[1].strip()
+                    m = _SSH_HOST_KEY_RE.match(candidate)
+                    if m:
+                        pinned_lines.append(f"colab-runtime {m.group(1)} {m.group(2)}\n")
+        except Exception as exc:
+            self.log(f"SSH host key probe skipped ({exc}); using per-session accept-new fallback.", "warn")
+
+        tmp_path = kh_path.parent / f".{kh_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("".join(pinned_lines))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, kh_path)
+            with contextlib.suppress(OSError):
+                os.chmod(kh_path, 0o600)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        if not pinned_lines:
+            self.log(
+                "Remote VM sshd host key not yet available; using StrictHostKeyChecking=accept-new with per-session known_hosts.",
+                "warn",
+            )
+        return kh_path, bool(pinned_lines)
 
     def _resolve_tunnel_bind_hosts(self) -> list[str]:
         with self.lock:
             raw_override = self.env_vars.get("TUNNEL_BIND_HOSTS", "")
+            has_vllm_key = bool((self.env_vars.get("VLLM_API_KEY") or "").strip())
+            allow_unauth_cfg = (self.env_vars.get("ALLOW_UNAUTHENTICATED_NON_LOOPBACK_TUNNEL") or "").strip().lower()
+
         if raw_override:
-            return [ip.strip() for ip in raw_override.split(",") if ip.strip()]
-        return ["127.0.0.1"]
+            tokens = [ip.strip() for ip in raw_override.split(",") if ip.strip()]
+            if not tokens:
+                raise ValueError("TUNNEL_BIND_HOSTS contains no valid IP addresses.")
+        else:
+            tokens = ["127.0.0.1"]
+
+        parsed_hosts: list[str] = []
+        has_non_loopback = False
+        for tok in tokens:
+            try:
+                ip_obj = ipaddress.ip_address(tok)
+            except ValueError as exc:
+                raise ValueError(f"Invalid IP address in TUNNEL_BIND_HOSTS: {tok!r}") from exc
+            norm = str(ip_obj)
+            if not ip_obj.is_loopback:
+                has_non_loopback = True
+            if norm not in parsed_hosts:
+                parsed_hosts.append(norm)
+
+        app_env = (os.environ.get("APP_ENV") or "").strip().lower()
+        cookie_secure = (os.environ.get("COOKIE_SECURE", "true")).strip().lower() in ("1", "true", "yes")
+        allow_unauth_env = (os.environ.get("ALLOW_UNAUTHENTICATED_NON_LOOPBACK_TUNNEL") or "").strip().lower()
+        allow_unauth = (allow_unauth_env or allow_unauth_cfg) in ("1", "true", "yes")
+
+        if has_non_loopback and app_env == "production" and not has_vllm_key and cookie_secure and not allow_unauth:
+            raise ValueError(
+                "Refusing non-loopback SSH tunnel bind in production without VLLM_API_KEY "
+                "(set VLLM_API_KEY, bind 127.0.0.1, or explicitly set ALLOW_UNAUTHENTICATED_NON_LOOPBACK_TUNNEL=true)."
+            )
+        return parsed_hosts
 
     def _refresh_tunnel_status(self) -> None:
         with self.lock:
-            alive = self.tunnel_proc is not None and self.tunnel_proc.poll() is None
-            port = self.config["local_port"]
-            binds = self.state["tunnel"].get("bind_hosts") or ["127.0.0.1"]
-            self.state["tunnel"] = {
-                "running": alive,
-                "local_url": f"http://127.0.0.1:{port}/v1" if alive else None,
-                "bind_hosts": binds,
-                "pid": self.tunnel_proc.pid if alive and self.tunnel_proc else None,
-            }
+            proc = self.tunnel_proc
+            alive = proc is not None and proc.poll() is None
+            if not alive and proc is not None:
+                self.tunnel_proc = None
+                self._tunnel_bound_port = None
+                self._tunnel_bound_session = None
+            binds = list((self.state.get("tunnel") or {}).get("bind_hosts") or ["127.0.0.1"])
+            if alive and proc is not None:
+                bound_port = self._tunnel_bound_port if self._tunnel_bound_port is not None else int(self.config["local_port"])
+                bound_sess = self._tunnel_bound_session if self._tunnel_bound_session is not None else str(self.config["session_name"])
+                self.state["tunnel"] = {
+                    "running": True,
+                    "local_url": f"http://127.0.0.1:{bound_port}/v1",
+                    "bind_hosts": binds,
+                    "pid": proc.pid,
+                    "port": bound_port,
+                    "session_name": bound_sess,
+                }
+            else:
+                self.state["tunnel"] = {
+                    "running": False,
+                    "local_url": None,
+                    "bind_hosts": binds,
+                    "pid": None,
+                    "port": None,
+                    "session_name": None,
+                }
 
-    def start_tunnel(self) -> None:
-        self._refresh_tunnel_status()
-        with self.lock:
-            if self.state["tunnel"]["running"]:
-                return
-            sess = self.config["session_name"]
-            port = self.config["local_port"]
-            colab_auth = self.env_vars.get("COLAB_AUTH", "")
-        bind_hosts = self._resolve_tunnel_bind_hosts()
-        key_path = self._ensure_tunnel_key()
-        auth_part = f" --auth={shlex.quote(colab_auth)}" if colab_auth in ("oauth2", "adc") else ""
-        proxy_cmd = f"{shlex.quote(self.colab_bin)}{auth_part} ssh --proxy-mode -s {shlex.quote(sess)} -i {shlex.quote(str(key_path))}"
-        ssh_cmd = ["ssh", "-N"]
-        for host_ip in bind_hosts:
-            ssh_cmd.extend(["-L", f"{host_ip}:{port}:127.0.0.1:8000"])
-        ssh_cmd.extend([
-            "-o", f"ProxyCommand={proxy_cmd}",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=20",
-            "-o", "ServerAliveCountMax=3",
-            "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR",
-            "-i", str(key_path),
-            "root@colab-runtime",
-        ])
-        proc = subprocess.Popen(ssh_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        time.sleep(1.4)
-        if proc.poll() is not None:
-            err = (proc.stderr.read() if proc.stderr else "").strip()
-            self.log(f"SSH tunnel exited: {err or 'closed'}", "warn")
-            return
-        with self.lock:
-            self.tunnel_proc = proc
-            self.state["tunnel"]["bind_hosts"] = bind_hosts
-        self._refresh_tunnel_status()
-        self.log(f"SSH tunnel open on port {port} ({', '.join(bind_hosts)}).")
+    @staticmethod
+    def _drain_stderr(stream: Any, tail: deque[str], lock: threading.Lock) -> None:
+        try:
+            for line in stream:
+                cleaned = line.strip()
+                if cleaned:
+                    with lock:
+                        tail.append(cleaned)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                stream.close()
 
-    def stop_tunnel(self) -> None:
+    def _stop_tunnel_unlocked(self) -> None:
+        """Stop the SSH tunnel process group cleanly (caller MUST hold self.tunnel_lock)."""
         with self.lock:
             proc = self.tunnel_proc
             self.tunnel_proc = None
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            self._tunnel_bound_port = None
+            self._tunnel_bound_session = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != os.getpgid(os.getpid()):
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                        if pgid != os.getpgid(os.getpid()):
+                            os.killpg(pgid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=3)
+            else:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=1)
         self._refresh_tunnel_status()
+
+    def start_tunnel(self) -> None:
+        with self.tunnel_lock:
+            self._refresh_tunnel_status()
+            with self.lock:
+                sess = str(self.config["session_name"])
+                port = int(self.config["local_port"])
+                colab_auth = self.env_vars.get("COLAB_AUTH", "")
+                cur_tun = dict(self.state.get("tunnel") or {})
+            try:
+                bind_hosts = self._resolve_tunnel_bind_hosts()
+            except ValueError as exc:
+                self.log(f"SSH tunnel blocked: {exc}", "error")
+                return
+
+            if cur_tun.get("running"):
+                same_target = (
+                    cur_tun.get("session_name") == sess
+                    and cur_tun.get("port") == port
+                    and list(cur_tun.get("bind_hosts") or []) == bind_hosts
+                )
+                if same_target:
+                    return
+                self.log(
+                    f"Restarting SSH tunnel for updated target (session={sess}, port={port}, hosts={', '.join(bind_hosts)})."
+                )
+                self._stop_tunnel_unlocked()
+
+            try:
+                key_path = self._ensure_tunnel_key()
+            except (subprocess.SubprocessError, OSError) as exc:
+                self.log(f"Failed to prepare SSH tunnel key: {exc}", "error")
+                return
+
+            kh_path, host_key_pinned = self._fetch_and_pin_ssh_host_key(sess)
+            strict_opt = "StrictHostKeyChecking=yes" if host_key_pinned else "StrictHostKeyChecking=accept-new"
+
+            auth_part = f" --auth={shlex.quote(colab_auth)}" if colab_auth in ("oauth2", "adc") else ""
+            proxy_cmd = f"{shlex.quote(self.colab_bin)}{auth_part} ssh --proxy-mode -s {shlex.quote(sess)} -i {shlex.quote(str(key_path))}"
+            ssh_cmd = ["ssh", "-N", "-T"]
+            for host_ip in bind_hosts:
+                bind_spec = f"[{host_ip}]" if ":" in host_ip else host_ip
+                ssh_cmd.extend(["-L", f"{bind_spec}:{port}:127.0.0.1:8000"])
+            ssh_cmd.extend([
+                "-o", f"ProxyCommand={proxy_cmd}",
+                "-o", "BatchMode=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "PermitLocalCommand=no",
+                "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=20",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "IdentitiesOnly=yes",
+                "-o", strict_opt,
+                "-o", f"UserKnownHostsFile={kh_path}",
+                "-o", "LogLevel=ERROR",
+                "-i", str(key_path),
+                "root@colab-runtime",
+            ])
+            err_tail: deque[str] = deque(maxlen=20)
+            try:
+                proc = subprocess.Popen(
+                    ssh_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=self._build_subprocess_env(),
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                self.log(f"Failed to launch SSH tunnel process: {exc}", "error")
+                return
+            if proc.stderr is not None:
+                threading.Thread(
+                    target=self._drain_stderr,
+                    args=(proc.stderr, err_tail, self._tunnel_err_lock),
+                    daemon=True,
+                ).start()
+            time.sleep(1.4)
+            if proc.poll() is not None:
+                with self._tunnel_err_lock:
+                    err = " | ".join(err_tail).strip()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=1)
+                self.log(f"SSH tunnel exited: {err or 'closed'}", "warn")
+                return
+            with self.lock:
+                self.tunnel_proc = proc
+                self._tunnel_stderr_tail = err_tail
+                self._tunnel_bound_port = port
+                self._tunnel_bound_session = sess
+                self.state["tunnel"]["bind_hosts"] = bind_hosts
+            self._refresh_tunnel_status()
+            self.log(f"SSH tunnel open on port {port} ({', '.join(bind_hosts)}).")
+
+    def stop_tunnel(self) -> None:
+        with self.tunnel_lock:
+            self._stop_tunnel_unlocked()
 
     def stop_remote_engine(self) -> dict[str, Any]:
         """Stop only the inference model server on the active Colab GPU VM without stopping the VM."""
-        with self.lock:
-            sess_name = str(self.config["session_name"])
-            has_sess = any(s.get("name") == sess_name for s in self.state["sessions"])
-            self.state["auto_enabled"] = False
-            self.state["engine_stopped_by_user"] = True
-            self.state["next_retry_ts"] = None
-            self._consecutive_deploy_failures = 0
-            if has_sess:
-                self.state["phase"] = "stopping_engine"
+        if not self._stop_lock.acquire(blocking=False):
+            return {"ok": True, "stopped": False, "gpu_kept": True, "already_stopping": True}
+        try:
+            with self.lock:
+                self._session_epoch += 1
+                sess_name = str(self.config["session_name"])
+                has_sess = any(s.get("name") == sess_name for s in self.state["sessions"])
+                self.state["auto_enabled"] = False
+                self.state["engine_stopped_by_user"] = True
+                self.state["next_retry_ts"] = None
+                self._consecutive_deploy_failures = 0
+                self._deploy_pending_readiness = False
+                if has_sess:
+                    self.state["phase"] = "stopping_engine"
+                else:
+                    self.state["phase"] = "idle"
+
+            if not has_sess:
+                self.log("No active Colab GPU session to stop model server on.", "warn")
+                return {"ok": True, "stopped": False, "gpu_kept": False}
+
+            cp = self._run_colab(
+                ["exec", "-s", sess_name, "--timeout", "40"],
+                stdin_text=build_remote_stop_engine_code(),
+                timeout=50,
+            )
+            raw_out = strip_ansi(f"{cp.stdout}\n{cp.stderr}").strip()
+            if cp.returncode != 0:
+                self.log(f"Stop model server returned warning: {raw_out[-240:]}", "warn")
             else:
-                self.state["phase"] = "idle"
+                self.log(f"Stopped model server on '{sess_name}' (Colab GPU VM remains active).")
 
-        if not has_sess:
-            self.log("No active Colab GPU session to stop model server on.", "warn")
-            return {"ok": True, "stopped": False, "gpu_kept": False}
+            with self.lock:
+                self.state["remote"]["vllm_alive"] = False
+                self.state["remote"]["vllm_ready"] = False
+                self.state["remote"]["vllm_pid"] = None
+                self.state["remote"]["models"] = []
+                self._remote_version += 1
+                self.state["token_speed"] = {
+                    "measured_tps": None,
+                    "completion_tokens": None,
+                    "prompt_tokens": None,
+                    "latency_ms": None,
+                    "measured_at": None,
+                    "experimental": True,
+                }
+                self.state["phase"] = "engine_stopped"
 
-        cp = self._run_colab(
-            ["exec", "-s", sess_name, "--timeout", "40"],
-            stdin_text=build_remote_stop_engine_code(),
-            timeout=50,
-        )
-        raw_out = strip_ansi(f"{cp.stdout}\n{cp.stderr}").strip()
-        if cp.returncode != 0:
-            self.log(f"Stop model server returned warning: {raw_out[-240:]}", "warn")
-        else:
-            self.log(f"Stopped model server on '{sess_name}' (Colab GPU VM remains active).")
-
-        with self.lock:
-            self.state["remote"]["vllm_alive"] = False
-            self.state["remote"]["vllm_ready"] = False
-            self.state["remote"]["vllm_pid"] = None
-            self.state["remote"]["models"] = []
-            self.state["token_speed"] = {
-                "measured_tps": None,
-                "completion_tokens": None,
-                "prompt_tokens": None,
-                "latency_ms": None,
-                "measured_at": None,
-                "experimental": True,
-            }
-            self.state["phase"] = "engine_stopped"
-
-        self._probe_and_keepalive(sess_name)
-        return {"ok": True, "stopped": True, "gpu_kept": True}
+            self._probe_and_keepalive(sess_name)
+            return {"ok": True, "stopped": True, "gpu_kept": True}
+        finally:
+            self._stop_lock.release()
 
     def stop_remote_session(self, session_name: str | None = None) -> None:
-        with self.lock:
-            target = session_name or self.config["session_name"]
-            if target == self.config["session_name"]:
-                self.state["auto_enabled"] = False
-                self.state["engine_stopped_by_user"] = False
-                self._consecutive_deploy_failures = 0
-                self.state["phase"] = "stopping"
-        self.stop_tunnel()
-        cp = self._run_colab(["stop", "-s", target], timeout=35)
-        if cp.returncode == 0:
-            self.log(f"Stopped Colab session '{target}' and ended GPU billing.")
-        else:
-            self.log(f"Stop '{target}': {(cp.stderr or cp.stdout).strip()}", "warn")
-        with self.lock:
-            self.state["sessions"] = [
-                s for s in (self.state.get("sessions") or [])
-                if s.get("name") != target and s.get("endpoint") != target
-            ]
-            if not self.state["sessions"]:
-                self._tracked_session_endpoint = None
-                self._reset_session_telemetry_locked(clear_remote=True)
-                self._enrich_usage_runway_locked()
-        self.refresh_colab_status(include_probe=False)
+        if not self._stop_lock.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                self._session_epoch += 1
+                cfg_sess = str(self.config["session_name"])
+                sessions = list(self.state.get("sessions") or [])
+                if session_name:
+                    target = str(session_name).strip()
+                elif any(s.get("name") == cfg_sess for s in sessions):
+                    target = cfg_sess
+                elif sessions:
+                    first = sessions[0]
+                    ep = str(first.get("endpoint") or "").strip()
+                    sname = str(first.get("name") or "").strip()
+                    target = ep or (sname if sname and sname != "?" else cfg_sess)
+                else:
+                    target = cfg_sess
 
-    def deploy_vllm_on_active_session(self, force_restart: bool = False) -> bool:
+                matches_active = any(
+                    s.get("name") == target or s.get("endpoint") == target
+                    for s in sessions
+                )
+                if target == cfg_sess or matches_active or session_name is None:
+                    self.state["auto_enabled"] = False
+                    self.state["engine_stopped_by_user"] = False
+                    self._consecutive_deploy_failures = 0
+                    self._deploy_pending_readiness = False
+                    self.state["phase"] = "stopping"
+            self.stop_tunnel()
+            self._clear_session_known_hosts(target)
+            if target != cfg_sess:
+                self._clear_session_known_hosts(cfg_sess)
+            cp = self._run_colab(["stop", "-s", target], timeout=35)
+            if cp.returncode == 0:
+                self.log(f"Stopped Colab session '{target}' and ended GPU billing.")
+            else:
+                self.log(f"Stop '{target}': {(cp.stderr or cp.stdout).strip()}", "warn")
+            with self.lock:
+                self.state["sessions"] = [
+                    s for s in (self.state.get("sessions") or [])
+                    if s.get("name") != target and s.get("endpoint") != target
+                ]
+                self._remote_version += 1
+                if not self.state["sessions"]:
+                    self._tracked_session_endpoint = None
+                    self._session_started_ts = None
+                    self._session_uptime_synced = False
+                    self._session_start_cu = None
+                    self._last_active_ts = None
+                    self._reset_session_telemetry_locked(clear_remote=True)
+                    self._enrich_usage_runway_locked()
+            self.refresh_colab_status(include_probe=False, must_run=True)
+        finally:
+            self._stop_lock.release()
+
+    def deploy_vllm_on_active_session(
+        self,
+        force_restart: bool = False,
+        *,
+        release_on_mismatch: bool = False,
+        reset_failures: bool = False,
+    ) -> bool:
+        if not self.deploy_lock.acquire(blocking=False):
+            self.log("Skipped duplicate deploy: an engine launch is already in progress.", "warn")
+            return False
+        try:
+            return self._deploy_vllm_locked(
+                force_restart=force_restart,
+                release_on_mismatch=release_on_mismatch,
+                reset_failures=reset_failures,
+            )
+        finally:
+            self.deploy_lock.release()
+
+    def _deploy_vllm_locked(
+        self,
+        *,
+        force_restart: bool = False,
+        release_on_mismatch: bool = False,
+        reset_failures: bool = False,
+    ) -> bool:
         self.reload_env(quiet=True)
         with self.lock:
+            start_epoch = self._session_epoch
+            start_auth_epoch = self._auth_epoch
             self.state["engine_stopped_by_user"] = False
             self.state["token_speed"] = {
                 "measured_tps": None,
@@ -3674,7 +3096,7 @@ class ColabEngineController:
                 "measured_at": None,
                 "experimental": True,
             }
-            if force_restart:
+            if reset_failures:
                 self._consecutive_deploy_failures = 0
             cfg = dict(self.config)
             ev = dict(self.env_vars)
@@ -3685,14 +3107,28 @@ class ColabEngineController:
             return False
 
         probe = self._probe_and_keepalive(sess_name)
+        with self.lock:
+            if self._session_epoch != start_epoch or self._auth_epoch != start_auth_epoch:
+                return False
         gpu_info = (probe or {}).get("gpu") or {}
         assigned_hw = sess.get("hardware", "")
         total_vram_gb = (gpu_info.get("mem_total_mib") or 0.0) / 1024.0
 
         if cfg["strict_hardware"]:
             if assigned_hw not in cfg["gpu_chain"]:
-                self.log(f"Server assigned {assigned_hw} instead of {cfg['gpu_chain']}; releasing VM.", "warn")
-                self._run_colab(["stop", "-s", sess_name], timeout=30)
+                if release_on_mismatch:
+                    self.log(f"Server assigned {assigned_hw} instead of {cfg['gpu_chain']}; releasing VM.", "warn")
+                    self.stop_remote_session(sess_name)
+                    return False
+                self.log(
+                    f"Active GPU ({assigned_hw or 'unknown'}) is not in your GPU Assignment list ({', '.join(cfg['gpu_chain'])}). "
+                    f"Kept your GPU VM running; enable {assigned_hw or 'this GPU'} in Model & Scaling or stop the instance manually.",
+                    "error",
+                )
+                with self.lock:
+                    self.state["auto_enabled"] = False
+                    self.state["next_retry_ts"] = None
+                    self.state["phase"] = "deploy_failed"
                 return False
             allow_mid = self._allows_mid_tier_gpus_for_cfg(cfg)
             if (
@@ -3701,13 +3137,26 @@ class ColabEngineController:
                 and total_vram_gb
                 and total_vram_gb < LOCKED_PRECISION["min_vram_gb"]
             ):
-                self.log(f"Assigned GPU has {total_vram_gb:.1f} GiB (< 75 GiB required); releasing VM.", "warn")
-                self._run_colab(["stop", "-s", sess_name], timeout=30)
+                if release_on_mismatch:
+                    self.log(f"Assigned GPU has {total_vram_gb:.1f} GiB (< 75 GiB required); releasing VM.", "warn")
+                    self.stop_remote_session(sess_name)
+                    return False
+                self.log(
+                    f"Active GPU has {total_vram_gb:.1f} GiB (< 75 GiB required for this model without RAM offload). "
+                    "Kept your GPU VM running; switch to a smaller/GGUF model or enable Host RAM Offload.",
+                    "error",
+                )
+                with self.lock:
+                    self.state["auto_enabled"] = False
+                    self.state["next_retry_ts"] = None
+                    self.state["phase"] = "deploy_failed"
                 return False
 
         # Recompute exact concurrency after real GPU VRAM and host RAM are known!
         rec = self._recompute_concurrency()
         with self.lock:
+            if self._session_epoch != start_epoch or self._auth_epoch != start_auth_epoch:
+                return False
             cfg = dict(self.config)
             effective_seqs = int(cfg["max_num_seqs"])
             served_name = str(cfg["served_model_name"])
@@ -3788,6 +3237,7 @@ class ColabEngineController:
                 concise = concise[-320:]
             self.log(f"{engine_label} launch failed: {concise}", "error")
             with self.lock:
+                self._deploy_pending_readiness = False
                 self._consecutive_deploy_failures += 1
                 fails = self._consecutive_deploy_failures
                 if fails >= 3:
@@ -3807,10 +3257,13 @@ class ColabEngineController:
             return False
 
         with self.lock:
-            self._consecutive_deploy_failures = 0
+            if self._session_epoch != start_epoch or self._auth_epoch != start_auth_epoch:
+                return False
+            # Keep _consecutive_deploy_failures intact until _probe_and_keepalive observes vllm_ready=True
+            self._deploy_pending_readiness = True
             self.state["next_retry_ts"] = None
             self.state["last_error"] = None
-        self.log(f"{engine_label} active as '{served_name}' ({out.splitlines()[-1] if out else 'ok'}).")
+        self.log(f"{engine_label} launched as '{served_name}' ({out.splitlines()[-1] if out else 'ok'}).")
         if cfg["auto_tunnel"]:
             self.start_tunnel()
         self._probe_and_keepalive(sess_name)
@@ -3860,10 +3313,12 @@ class ColabEngineController:
             else:
                 with self.lock:
                     self.state["sessions"] = list(candidates)
+                    self._remote_version += 1
                 return "blocked", candidates[0]
 
         with self.lock:
             self.state["sessions"] = list(candidates)
+            self._remote_version += 1
 
         raw_active_assignments = 0
         usage_cp = self._run_colab(["usage"], timeout=25)
@@ -3895,9 +3350,14 @@ class ColabEngineController:
         with self.lock:
             cfg = dict(self.config)
             sess_name = cfg["session_name"]
+            start_auth_epoch = self._auth_epoch
+            if not self.state["auto_enabled"]:
+                return
 
         status_code, active_sess = self._reconcile_single_runtime(sess_name)
         with self.lock:
+            if self._auth_epoch != start_auth_epoch:
+                return
             balance = self.state["usage"].get("balance_cu")
 
         if balance is not None and balance < cfg["min_cu_floor"]:
@@ -3916,9 +3376,15 @@ class ColabEngineController:
 
         if status_code == "adopt" and active_sess is not None:
             with self.lock:
+                auto_on = bool(self.state.get("auto_enabled"))
+                user_stopped = bool(self.state.get("engine_stopped_by_user"))
+                cur_next_retry = self.state.get("next_retry_ts")
                 vllm_alive = self.state["remote"].get("vllm_alive", False)
+            if not auto_on or user_stopped:
+                return
             if not vllm_alive:
-                self.deploy_vllm_on_active_session()
+                if cur_next_retry is None or time.time() >= cur_next_retry:
+                    self.deploy_vllm_on_active_session()
             elif cfg["auto_tunnel"]:
                 self.start_tunnel()
             return
@@ -3958,16 +3424,24 @@ class ColabEngineController:
 
         for gpu in eligible_chain:
             with self.lock:
-                if not self.state["auto_enabled"]:
+                if not self.state["auto_enabled"] or self._auth_epoch != start_auth_epoch:
                     return
+                start_session_epoch = self._session_epoch
 
             recheck, late_sess = self._reconcile_single_runtime(sess_name)
             if recheck == "adopt" and late_sess is not None:
+                with self.lock:
+                    if (
+                        not self.state["auto_enabled"]
+                        or self.state.get("engine_stopped_by_user")
+                        or self._session_epoch != start_session_epoch
+                        or self._auth_epoch != start_auth_epoch
+                    ):
+                        return
                 if self.deploy_vllm_on_active_session():
                     with self.lock:
                         self.state["next_retry_ts"] = None
-                    return
-                continue
+                return
             if recheck != "none":
                 return
 
@@ -3986,9 +3460,21 @@ class ColabEngineController:
             if cp.returncode == 0:
                 self._clear_tos_required()
                 post_code, _ = self._reconcile_single_runtime(sess_name)
-                if post_code == "adopt" and self.deploy_vllm_on_active_session():
+                if post_code == "adopt":
                     with self.lock:
-                        self.state["next_retry_ts"] = None
+                        if (
+                            not self.state["auto_enabled"]
+                            or self.state.get("engine_stopped_by_user")
+                            or self._session_epoch != start_session_epoch
+                            or self._auth_epoch != start_auth_epoch
+                        ):
+                            return
+                    if self.deploy_vllm_on_active_session(release_on_mismatch=True):
+                        with self.lock:
+                            self.state["next_retry_ts"] = None
+                    # VM was allocated via `colab new`; NEVER fall through to overwrite deploy_failed with "All GPUs busy"
+                    return
+                if post_code == "blocked":
                     return
             else:
                 assign_err = "\n".join(p for p in (cp.stdout, cp.stderr) if p).strip()
@@ -4002,12 +3488,23 @@ class ColabEngineController:
                 post_fail, late_sess = self._reconcile_single_runtime(sess_name)
                 if post_fail == "adopt" and late_sess is not None:
                     self._clear_tos_required()
-                    if self.deploy_vllm_on_active_session():
+                    with self.lock:
+                        if (
+                            not self.state["auto_enabled"]
+                            or self.state.get("engine_stopped_by_user")
+                            or self._session_epoch != start_session_epoch
+                            or self._auth_epoch != start_auth_epoch
+                        ):
+                            return
+                    if self.deploy_vllm_on_active_session(release_on_mismatch=True):
                         with self.lock:
                             self.state["next_retry_ts"] = None
-                        return
+                    # VM was allocated despite non-zero exit; NEVER fall through to overwrite deploy_failed
+                    return
 
         with self.lock:
+            if not self.state["auto_enabled"] or self._auth_epoch != start_auth_epoch:
+                return
             wait_s = cfg["retry_interval_sec"]
             self.state["phase"] = "waiting_retry"
             self.state["next_retry_ts"] = int(time.time() + wait_s)
@@ -4022,6 +3519,7 @@ class ColabEngineController:
             if enabled:
                 self.state["engine_stopped_by_user"] = False
                 self._consecutive_deploy_failures = 0
+                self._deploy_pending_readiness = False
             elif self.state["phase"].startswith(("assigning", "waiting")):
                 self.state["phase"] = "idle"
         self.log("Auto-provisioner enabled." if enabled else "Auto-provisioner paused.")
@@ -4034,44 +3532,55 @@ class ColabEngineController:
             now = time.time()
             self._refresh_tunnel_status()
             with self.lock:
-                auto_on = self.state["auto_enabled"]
-                next_retry = self.state["next_retry_ts"]
-                ping_on = self.config["auto_ping_enabled"]
-                ping_interval = self.config["auto_ping_interval_sec"]
-                sess_name = self.config["session_name"]
+                ping_on = bool(self.config["auto_ping_enabled"])
+                ping_interval = int(self.config["auto_ping_interval_sec"])
+                sess_name = str(self.config["session_name"])
                 has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
-                vllm_alive = bool(self.state["remote"].get("vllm_alive"))
-                auto_tun = bool(self.config["auto_tunnel"])
-                tun_alive = bool(self.state["tunnel"].get("running"))
-                served_name = str(self.config["served_model_name"])
-                loaded_models = list(self.state["remote"].get("models") or [])
 
             try:
                 if now >= next_status_ts:
                     self.refresh_colab_status(include_probe=has_active_target and ping_on)
                     next_status_ts = time.time() + min(30, max(15, ping_interval))
                     next_ping_ts = time.time() + ping_interval
-                    with self.lock:
-                        has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
-                        vllm_alive = bool(self.state["remote"].get("vllm_alive"))
-                        tun_alive = bool(self.state["tunnel"].get("running"))
-                        loaded_models = list(self.state["remote"].get("models") or [])
                 elif has_active_target and ping_on and now >= next_ping_ts:
                     self._probe_and_keepalive(sess_name)
                     next_ping_ts = time.time() + ping_interval
 
-                if has_active_target:
-                    if self.evaluate_cost_guard():
-                        has_active_target = False
-                        auto_on = False
+                # Re-read state under lock after blocking status/probe calls
+                with self.lock:
+                    sess_name = str(self.config["session_name"])
+                    has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
 
-                if has_active_target and auto_tun and not tun_alive:
+                if has_active_target:
+                    self.evaluate_cost_guard()
+
+                self._refresh_tunnel_status()
+                with self.lock:
+                    sess_name = str(self.config["session_name"])
+                    local_port = int(self.config["local_port"])
+                    has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
+                    auto_tun = bool(self.config["auto_tunnel"])
+                    tun = self.state.get("tunnel") or {}
+                    tun_alive = bool(tun.get("running"))
+                    tun_mismatch = (
+                        tun.get("port") != local_port
+                        or tun.get("session_name") != sess_name
+                    )
+
+                if has_active_target and auto_tun and (not tun_alive or tun_mismatch):
                     self.start_tunnel()
 
-                # Auto-upgrade running engine only when auto-provisioner is active and not in retry backoff
+                # Re-read fresh config/state under lock before alias-switch decision
                 with self.lock:
+                    auto_on = bool(self.state["auto_enabled"])
                     user_stopped_engine = bool(self.state.get("engine_stopped_by_user"))
                     cur_next_retry = self.state.get("next_retry_ts")
+                    sess_name = str(self.config["session_name"])
+                    served_name = str(self.config["served_model_name"])
+                    has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
+                    vllm_alive = bool(self.state["remote"].get("vllm_alive"))
+                    loaded_models = list(self.state["remote"].get("models") or [])
+
                 if (
                     auto_on
                     and not user_stopped_engine
@@ -4082,7 +3591,16 @@ class ColabEngineController:
                     and served_name not in loaded_models
                 ):
                     self.log(f"Switching live model served alias from {loaded_models[0]} -> '{served_name}'...")
-                    self.deploy_vllm_on_active_session(force_restart=True)
+                    self.deploy_vllm_on_active_session(force_restart=True, reset_failures=False)
+
+                # Re-read fresh state/config under lock after alias-switch deploy
+                with self.lock:
+                    auto_on = bool(self.state["auto_enabled"])
+                    user_stopped_engine = bool(self.state.get("engine_stopped_by_user"))
+                    cur_next_retry = self.state.get("next_retry_ts")
+                    sess_name = str(self.config["session_name"])
+                    has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
+                    vllm_alive = bool(self.state["remote"].get("vllm_alive"))
 
                 needs_provision = (not has_active_target) or (not vllm_alive and not user_stopped_engine)
                 gpu_avail = self.get_gpu_availability()
@@ -4097,7 +3615,7 @@ class ColabEngineController:
                     auto_on
                     and needs_provision
                     and eligible_to_provision
-                    and (next_retry is None or time.time() >= next_retry)
+                    and (cur_next_retry is None or time.time() >= cur_next_retry)
                 ):
                     self._attempt_assign_and_run()
             except Exception as exc:
