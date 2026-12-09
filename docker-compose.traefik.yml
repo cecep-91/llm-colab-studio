@@ -3,8 +3,8 @@ services:
     image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
     restart: unless-stopped
     read_only: true
-    mem_limit: 512m
-    cpus: 1.0
+    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
+    cpus: ${POSTGRES_CPU_LIMIT:-1.0}
     pids_limit: 256
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
@@ -39,8 +39,8 @@ services:
     container_name: ${CONTAINER_NAME:-colab-dashboard}
     restart: unless-stopped
     read_only: true
-    mem_limit: 768m
-    cpus: 2.0
+    mem_limit: ${APP_MEM_LIMIT:-768m}
+    cpus: ${APP_CPU_LIMIT:-1.0}
     pids_limit: 256
     depends_on:
       postgres:
