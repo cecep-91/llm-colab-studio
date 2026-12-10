@@ -2717,6 +2717,60 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
         self.assertIn("--ram-experts-mib", poly_concurrency["ram_offload"]["recommended_flag"])
         self.assertGreaterEqual(poly_concurrency["recommended_seqs"], 1)
 
+        # GLM-5.3-Flash / huihui-ai GLM-5.3-Flash-abliterated (hybrid linear + sparse MLA) must NOT overcount 45 full GQA layers
+        from backend.hf_inspector import _extract_architecture_kv_params
+
+        glm5_cfg = {
+            "architectures": ["Glm5NextForConditionalGeneration"],
+            "text_config": {
+                "num_hidden_layers": 45,
+                "num_attention_heads": 64,
+                "hidden_size": 4096,
+                "head_dim": 0,
+                "kv_lora_rank": 512,
+                "qk_rope_head_dim": 0,
+                "index_head_dim": 128,
+                "n_routed_experts": 288,
+                "num_experts_per_tok": 8,
+                "max_position_embeddings": 1048576,
+                "layer_types": (["linear_attention"] * 3 + ["deepseek_sparse_attention"]) * 11 + ["linear_attention"],
+            },
+        }
+        arch_ok, arch_summary, glm5_kv, _max_pos = _extract_architecture_kv_params(
+            glm5_cfg, fp8_kv_calibrated=False, quant_method="gguf"
+        )
+        self.assertTrue(arch_ok)
+        self.assertIsNotNone(glm5_kv)
+        assert glm5_kv is not None
+        self.assertEqual(glm5_kv["full_attention_layers"], 11)
+        self.assertEqual(glm5_kv["linear_attention_layers"], 34)
+        self.assertTrue(glm5_kv["is_mla"])
+        self.assertEqual(glm5_kv["mla_kv_dim"], 640)
+        self.assertIn("MLA 640d", arch_summary or "")
+
+        glm5_g4_256k = calculate_concurrency(
+            model_id="huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF",
+            max_model_len=262144,
+            gpu_name_or_tier="G4",
+            engine="polystrata",
+            model_meta={
+                "verified": True,
+                "model_id": "huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF",
+                "format": "gguf",
+                "weights_gib": 94.85,
+                "detected_bits": 2.1,
+                "kv_params": glm5_kv,
+            },
+            gguf_quant="UD-IQ2_XXS",
+            enable_ram_offload=True,
+            detected_ram_gib=167.0,
+        )
+        self.assertTrue(glm5_g4_256k["known"])
+        self.assertTrue(glm5_g4_256k["fits_on_gpu"])
+        self.assertLess(glm5_g4_256k["kv_per_session_gib"], 5.0)
+        self.assertLess(glm5_g4_256k["ram_offload"]["offload_gib"], 25.0)
+        self.assertGreaterEqual(glm5_g4_256k["recommended_seqs"], 1)
+
         # sglang specific checks
         self.assertIn("sglang.launch_server", sglang_code)
         self.assertIn('env.pop("SGLANG_API_KEY", None)', sglang_code)

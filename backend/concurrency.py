@@ -697,6 +697,8 @@ def calculate_concurrency(
     curated_prof = _curated_profile(clean_model_id) if eng in ("vllm", "sglang") else None
 
     # Determine model weights, KV geometry, MoE metadata, and estimation source
+    is_mla = False
+    mla_kv_dim: int | None = None
     if curated_prof is not None and not (meta_matches and model_meta and model_meta.get("format") == "gguf"):
         estimate_source = "curated"
         total_weights_gib = float(curated_prof["weights_gib"])
@@ -716,13 +718,20 @@ def calculate_concurrency(
         full_attn_layers_raw = (kv_params or {}).get("full_attention_layers")
         kv_heads_raw = (kv_params or {}).get("num_key_value_heads")
         head_dim_raw = (kv_params or {}).get("head_dim")
+        is_mla = bool((kv_params or {}).get("is_mla", False))
+        mla_kv_dim_raw = (kv_params or {}).get("mla_kv_dim") if is_mla else None
         arch_ok = bool(
             isinstance(full_attn_layers_raw, int)
             and full_attn_layers_raw > 0
-            and isinstance(kv_heads_raw, int)
-            and kv_heads_raw > 0
-            and isinstance(head_dim_raw, int)
-            and head_dim_raw > 0
+            and (
+                (
+                    isinstance(kv_heads_raw, int)
+                    and kv_heads_raw > 0
+                    and isinstance(head_dim_raw, int)
+                    and head_dim_raw > 0
+                )
+                or (isinstance(mla_kv_dim_raw, int) and mla_kv_dim_raw > 0)
+            )
         )
 
         if resolved_weights is None or not arch_ok:
@@ -761,8 +770,9 @@ def calculate_concurrency(
             overhead_gib = round(max(1.5, min(5.0, 1.5 + total_weights_gib * 0.08)), 2)
         total_layers = int(kv_params.get("num_hidden_layers") or full_attn_layers_raw)
         full_attn_layers = int(full_attn_layers_raw)
-        kv_heads = int(kv_heads_raw)
-        head_dim = int(head_dim_raw)
+        kv_heads = int(kv_heads_raw or 1)
+        head_dim = int(head_dim_raw or mla_kv_dim_raw or 1)
+        mla_kv_dim = int(mla_kv_dim_raw) if (is_mla and isinstance(mla_kv_dim_raw, int) and mla_kv_dim_raw > 0) else None
         linear_state_gib = float(kv_params.get("linear_state_gib_per_seq") or 0.0)
         fp8_kv_cal = bool(kv_params.get("fp8_kv_calibrated", False))
         is_moe = bool(kv_params.get("is_moe", False))
@@ -792,8 +802,12 @@ def calculate_concurrency(
         fp8_kv_calibrated=fp8_kv_cal,
     )
 
-    # Full-attention KV bytes per token = 2 (K,V) * full_attn_layers * kv_heads * head_dim * bytes_per_elem
-    kv_bytes_per_token = 2 * full_attn_layers * kv_heads * head_dim * bytes_per_elem
+    if is_mla and mla_kv_dim:
+        # MLA stores one compressed latent KV (+ RoPE / indexer dim) vector per full/sparse layer
+        kv_bytes_per_token = full_attn_layers * mla_kv_dim * bytes_per_elem
+    else:
+        # Full-attention KV bytes per token = 2 (K,V) * full_attn_layers * kv_heads * head_dim * bytes_per_elem
+        kv_bytes_per_token = 2 * full_attn_layers * kv_heads * head_dim * bytes_per_elem
     attn_kv_gib_per_seq = (max_model_len * kv_bytes_per_token) / (1024.0 ** 3)
     kv_per_seq_gib = round(attn_kv_gib_per_seq + linear_state_gib, 2)
 

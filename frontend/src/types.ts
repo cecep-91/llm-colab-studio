@@ -26,6 +26,8 @@ export interface ModelKvParams {
   linear_attention_layers: number;
   num_key_value_heads: number;
   head_dim: number;
+  is_mla?: boolean;
+  mla_kv_dim?: number | null;
   fp8_kv_calibrated: boolean;
   linear_state_gib_per_seq: number;
   quant_method: string | null;
