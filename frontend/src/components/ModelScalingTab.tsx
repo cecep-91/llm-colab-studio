@@ -11,6 +11,7 @@ import {
   FolderOpen,
   Gauge,
   HardDrive,
+  Image as ImageIcon,
   Layers,
   Link2,
   Loader2,
@@ -173,6 +174,8 @@ export function ModelScalingTab({
   const [ggufFile, setGgufFile] = useState(config.gguf_file || "");
   const [ggufQuant, setGgufQuant] = useState(config.gguf_quant || "");
   const [ggufFolderFilter, setGgufFolderFilter] = useState<string>("__all__");
+  const [mmprojFile, setMmprojFile] = useState(config.mmproj_file || "");
+  const [enableVision, setEnableVision] = useState(Boolean(config.enable_vision));
   const [servedName, setServedName] = useState(config.served_model_name);
   const [maxLen, setMaxLen] = useState(config.max_model_len);
   const [autoConcurrency, setAutoConcurrency] = useState(config.auto_concurrency);
@@ -231,6 +234,8 @@ export function ModelScalingTab({
         config.model_subpath || "",
         config.gguf_file || "",
         config.gguf_quant || "",
+        config.mmproj_file || "",
+        Boolean(config.enable_vision),
         config.served_model_name,
         config.max_model_len,
         config.auto_concurrency,
@@ -288,6 +293,8 @@ export function ModelScalingTab({
     setGgufFile(config.gguf_file || "");
     setGgufQuant(config.gguf_quant || "");
     setGgufFolderFilter("__all__");
+    setMmprojFile(config.mmproj_file || "");
+    setEnableVision(Boolean(config.enable_vision));
     setServedName(config.served_model_name);
     setMaxLen(config.max_model_len);
     setAutoConcurrency(config.auto_concurrency);
@@ -746,6 +753,15 @@ export function ModelScalingTab({
       const pickGguf = inspHasGguf && (curIsGguf || !inspHasSt);
       const pickSt = inspHasSt && (!pickGguf);
 
+      const inspMmproj = Array.isArray(insp.mmproj_files) ? insp.mmproj_files : [];
+      if (insp.verified) {
+        if (inspMmproj.length === 0) {
+          setMmprojFile("");
+          setEnableVision(false);
+        } else {
+          setMmprojFile((prev) => (prev && inspMmproj.includes(prev) ? prev : inspMmproj[0]));
+        }
+      }
       if (pickGguf) {
         const targetGgufEngine: EngineId =
           engineRef.current === "polystrata" ? "polystrata" : "llama_cpp";
@@ -901,6 +917,8 @@ export function ModelScalingTab({
     setGgufFile("");
     setGgufQuant("");
     setGgufFolderFilter("__all__");
+    setMmprojFile("");
+    setEnableVision(false);
     setInspectError(null);
     setCommandDirty(false);
     setCommandStatus("idle");
@@ -1179,6 +1197,8 @@ export function ModelScalingTab({
         model_subpath: modelSubpath.trim().replace(/\/+$/, ""),
         gguf_file: finalGgufFile,
         gguf_quant: finalGgufQuant,
+        mmproj_file: finalEngine === "llama_cpp" || finalEngine === "polystrata" ? mmprojFile : "",
+        enable_vision: finalEngine === "llama_cpp" || finalEngine === "polystrata" ? enableVision : false,
         served_model_name: finalServedName,
         max_model_len: finalMaxLen,
         auto_concurrency: finalAutoConcurrency,
@@ -2175,6 +2195,86 @@ export function ModelScalingTab({
               </p>
             ) : null}
           </div>
+
+          {/* Image Input / Vision (mmproj) Switch for GGUF engines */}
+          {isGgufEngine ? (() => {
+            const mmprojKnown = Array.isArray(activeModelMeta?.mmproj_files);
+            const mmprojList = mmprojKnown ? (activeModelMeta?.mmproj_files ?? []) : [];
+            const noMmprojInRepo = mmprojKnown && mmprojList.length === 0;
+            const activeMmproj =
+              (mmprojFile && (mmprojList.length === 0 || mmprojList.includes(mmprojFile))
+                ? mmprojFile
+                : mmprojList[0]) || "";
+            const engineLabel = engine === "polystrata" ? "PolyStrata (strata-vision)" : "llama.cpp (--mmproj)";
+            return (
+              <div className="rounded-xl border border-border p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <ImageIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <Label htmlFor="gguf-vision-switch" className="text-sm font-medium cursor-pointer">
+                      Image Input (Vision / mmproj)
+                    </Label>
+                    {mmprojList.length > 0 ? (
+                      <Badge variant={enableVision ? "success" : "outline"} className="font-mono text-[10px]">
+                        {mmprojList.length === 1
+                          ? mmprojList[0].split("/").pop()
+                          : `${mmprojList.length} mmproj files`}
+                      </Badge>
+                    ) : noMmprojInRepo ? (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        No mmproj in repo
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        Auto-detect on launch
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="shrink-0">
+                    <Switch
+                      id="gguf-vision-switch"
+                      checked={enableVision}
+                      disabled={noMmprojInRepo && !enableVision}
+                      onCheckedChange={(checked) => {
+                        setFormDirty(true);
+                        setEnableVision(checked);
+                        if (checked && !mmprojFile && mmprojList.length > 0) {
+                          setMmprojFile(mmprojList[0]);
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {noMmprojInRepo
+                    ? "This repository has no mmproj .gguf projector file and will run text-only."
+                    : `Downloads the repository's mmproj projector for ${engineLabel}. Runs on CPU below 20 GiB VRAM (e.g. T4) and on GPU for 24 GB+ cards.`}
+                </p>
+                {enableVision && mmprojList.length > 1 ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <Label htmlFor="gguf-mmproj-select" className="text-xs text-muted-foreground shrink-0">
+                      Projector file
+                    </Label>
+                    <select
+                      id="gguf-mmproj-select"
+                      value={activeMmproj}
+                      onChange={(e) => {
+                        setFormDirty(true);
+                        setMmprojFile(e.target.value);
+                      }}
+                      className="h-8 max-w-full rounded-md border border-input bg-background px-2.5 text-xs font-mono text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {mmprojList.map((mp) => (
+                        <option key={mp} value={mp}>
+                          {mp}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })() : null}
 
           {/* Auto-Concurrency Switch + String-Backed Manual Override */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-xl border border-border p-4">

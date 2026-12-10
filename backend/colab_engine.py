@@ -231,6 +231,8 @@ class ColabEngineController:
             "model_subpath": "",
             "gguf_file": "",
             "gguf_quant": "",
+            "mmproj_file": "",
+            "enable_vision": False,
             "served_model_name": DEFAULT_SERVED_NAME,
             "max_model_len": 262144,
             "auto_concurrency": True,
@@ -784,6 +786,8 @@ class ColabEngineController:
                     cfg["gguf_file"] = ""
                 if "gguf_quant" not in patch:
                     cfg["gguf_quant"] = ""
+                if "mmproj_file" not in patch:
+                    cfg["mmproj_file"] = ""
 
         if "model_subpath" in patch:
             raw_sub = "" if patch["model_subpath"] is None else str(patch["model_subpath"]).strip()
@@ -792,6 +796,16 @@ class ColabEngineController:
         if "gguf_file" in patch:
             raw_gguf = "" if patch["gguf_file"] is None else str(patch["gguf_file"]).strip()
             cfg["gguf_file"] = validate_gguf_file(raw_gguf) if raw_gguf else ""
+
+        if "mmproj_file" in patch:
+            raw_mp = "" if patch["mmproj_file"] is None else str(patch["mmproj_file"]).strip()
+            if raw_mp:
+                clean_mp = validate_gguf_file(raw_mp)
+                if "mmproj" not in clean_mp.rsplit("/", 1)[-1].lower():
+                    raise ValueError("mmproj_file must reference a valid mmproj .gguf file.")
+                cfg["mmproj_file"] = clean_mp
+            else:
+                cfg["mmproj_file"] = ""
 
         if "gguf_quant" in patch:
             raw_quant = "" if patch["gguf_quant"] is None else str(patch["gguf_quant"]).strip()
@@ -820,6 +834,7 @@ class ColabEngineController:
             "strict_hardware",
             "auto_concurrency",
             "enable_ram_offload",
+            "enable_vision",
             "auto_ping_enabled",
             "auto_stop_on_floor",
             "idle_stop_enabled",
@@ -904,6 +919,8 @@ class ColabEngineController:
             cfg["model"] = parsed["model"]
             model_changed = parsed["model"].lower() != prev_model.lower()
             if parsed["engine"] in ("llama_cpp", "polystrata"):
+                if model_changed and "mmproj_file" not in patch:
+                    cfg["mmproj_file"] = ""
                 if parsed["gguf_file"]:
                     cfg["gguf_file"] = parsed["gguf_file"]
                     if model_changed and "gguf_quant" not in patch:

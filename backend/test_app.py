@@ -5489,10 +5489,58 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
                     client.post("/api/config", json={"model_subpath": "../evil"}).status_code,
                     400,
                 )
+
+                # 5. Vision / mmproj config validation, persistence, and remote launch wiring
+                r_vis_on = client.post(
+                    "/api/config",
+                    json={
+                        "engine": "polystrata",
+                        "model": "llmfan46/G4-MeroMero-26B-A4B-it-uncensored-heretic-GGUF",
+                        "gpu_chain": ["T4"],
+                        "enable_vision": True,
+                        "mmproj_file": "G4-mmproj-BF16.gguf",
+                    },
+                )
+                self.assertEqual(r_vis_on.status_code, 200)
+                self.assertTrue(r_vis_on.json()["config"]["enable_vision"])
+                self.assertEqual(r_vis_on.json()["config"]["mmproj_file"], "G4-mmproj-BF16.gguf")
+                for bad_mp in ("../mmproj-BF16.gguf", "not-a-projector.gguf", "/etc/mmproj.gguf"):
+                    self.assertEqual(client.post("/api/config", json={"mmproj_file": bad_mp}).status_code, 400)
+                r_vis_off = client.post("/api/config", json={"enable_vision": False})
+                self.assertEqual(r_vis_off.status_code, 200)
+                self.assertFalse(r_vis_off.json()["config"]["enable_vision"])
             finally:
                 clear_hf_inspect_cache()
                 MultiEngineLaunchSecurityAndInspectTests._reset_controller_defaults(ctrl)
                 client.post("/api/config", json=ctrl.get_config_snapshot())
+
+        for builder, marker in (
+            (build_remote_llama_launch_code, '"--mmproj"'),
+            (build_remote_polystrata_launch_code, "_ensure_strata_vision"),
+        ):
+            v_script = builder(
+                model="llmfan46/G4-MeroMero-26B-A4B-it-uncensored-heretic-GGUF",
+                served_name="gemma4",
+                max_num_seqs=1,
+                cfg={"max_model_len": 8192, "enable_vision": True, "mmproj_file": "GGUF/mmproj-BF16.gguf"},
+            )
+            v_tree = ast.parse(v_script)
+            v_runner = next(
+                n.value.value
+                for n in ast.walk(v_tree)
+                if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_RUNNER_CODE" for t in n.targets)
+            )
+            ast.parse(v_runner)
+            self.assertIn(marker, v_runner)
+            self.assertIn("GGUF/mmproj-BF16.gguf", v_script)
+            with self.assertRaises(ValueError):
+                builder(
+                    model="llmfan46/G4-MeroMero-26B-A4B-it-uncensored-heretic-GGUF",
+                    served_name="gemma4",
+                    max_num_seqs=1,
+                    cfg={"max_model_len": 8192, "enable_vision": True, "mmproj_file": "weights.gguf"},
+                )
 
 
 if __name__ == "__main__":

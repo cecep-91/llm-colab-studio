@@ -292,6 +292,79 @@ def _resolve_and_download_gguf(cfg, hf_tok, lf):
     if not local_gguf_path.startswith(os.path.realpath(local_dir) + os.sep):
         raise RuntimeError("Resolved GGUF path escapes model download directory.")
     return gguf_file, local_gguf_path
+
+def _gpu_min_vram_mib():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+        vals = []
+        for raw in out.splitlines():
+            tok = raw.strip().split(".")[0]
+            if tok.isdigit():
+                vals.append(int(tok))
+        return min(vals) if vals else 0
+    except Exception:
+        return 0
+
+def _resolve_and_download_mmproj(cfg, resolved_gguf_file, hf_tok, lf):
+    from huggingface_hub import HfApi, hf_hub_download
+    safe_repo_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["model"])
+    local_dir = os.path.join("/content/models", safe_repo_dir)
+    os.makedirs(local_dir, exist_ok=True)
+    mmproj_file = str(cfg.get("mmproj_file") or "").strip()
+    if mmproj_file:
+        if (
+            not mmproj_file.lower().endswith(".gguf")
+            or "mmproj" not in os.path.basename(mmproj_file).lower()
+            or mmproj_file.startswith(("/", "-"))
+            or ".." in mmproj_file
+            or "//" in mmproj_file
+        ):
+            raise RuntimeError("Unsafe mmproj_file rejected: " + mmproj_file)
+    else:
+        api = HfApi(token=hf_tok or None)
+        candidates = [
+            f for f in api.list_repo_files(cfg["model"])
+            if f.lower().endswith(".gguf")
+            and "mmproj" in os.path.basename(f).lower()
+            and not f.startswith(("/", "-"))
+            and ".." not in f
+            and "//" not in f
+        ]
+        if not candidates:
+            lf.write("[bootstrap] WARNING: Vision enabled, but no mmproj .gguf file was found in " + cfg["model"] + "; starting text-only.\n")
+            lf.flush()
+            return None, None
+        pref_dir = resolved_gguf_file.rsplit("/", 1)[0].lower() if "/" in (resolved_gguf_file or "") else str(cfg.get("model_subpath") or "").strip().rstrip("/").lower()
+        def _rank(path):
+            pdir = path.rsplit("/", 1)[0].lower() if "/" in path else ""
+            base = os.path.basename(path).lower()
+            prec = 99
+            for idx, tok in enumerate(("bf16", "f16", "fp16", "q8_0", "f32")):
+                if tok in base:
+                    prec = idx
+                    break
+            return (0 if pdir == pref_dir else (1 if pdir == "" else 2), prec, path.lower())
+        candidates.sort(key=_rank)
+        mmproj_file = candidates[0]
+
+    lf.write("[bootstrap] Downloading vision projector (mmproj) from " + cfg["model"] + " (" + mmproj_file + ")...\n")
+    lf.flush()
+    local_mmproj_path = os.path.realpath(
+        hf_hub_download(
+            repo_id=cfg["model"],
+            filename=mmproj_file,
+            local_dir=local_dir,
+            token=hf_tok or None,
+        )
+    )
+    if not local_mmproj_path.startswith(os.path.realpath(local_dir) + os.sep):
+        raise RuntimeError("Resolved mmproj path escapes model download directory.")
+    return mmproj_file, local_mmproj_path
 """.strip()
 
 _REMOTE_HF_SAFETENSORS_SUBPATH_HELPER = r"""
@@ -1543,11 +1616,30 @@ def main():
     lf.write("[bootstrap] GGUF ready at " + local_gguf_path + "\n")
     lf.flush()
 
+    local_mmproj_path = None
+    if cfg.get("enable_vision"):
+        _resolved_mmproj, local_mmproj_path = _resolve_and_download_mmproj(cfg, _resolved_gguf_file, hf_tok, lf)
+        if local_mmproj_path:
+            lf.write("[bootstrap] Vision projector ready at " + local_mmproj_path + "\n")
+            lf.flush()
+
     safe_cmd = list(cfg["cmd_argv"])
     if safe_cmd and safe_cmd[0] == "llama-server":
         safe_cmd[0] = llama_bin
     placeholder = str(cfg["local_model_placeholder"])
     safe_cmd = [local_gguf_path if tok == placeholder else tok for tok in safe_cmd]
+    if local_mmproj_path:
+        safe_cmd.extend(["--mmproj", local_mmproj_path])
+        vram_mib = _gpu_min_vram_mib()
+        if 0 < vram_mib < 20000 and "--no-mmproj-offload" not in safe_cmd:
+            try:
+                hp = subprocess.run([llama_bin, "--help"], env=env, capture_output=True, text=True, timeout=15, shell=False)
+                if "--no-mmproj-offload" in (hp.stdout + "\n" + hp.stderr):
+                    safe_cmd.append("--no-mmproj-offload")
+                    lf.write("[bootstrap] Low-VRAM GPU (" + str(vram_mib) + " MiB); keeping llama.cpp mmproj encoder on CPU (--no-mmproj-offload).\n")
+                    lf.flush()
+            except Exception:
+                pass
 
     lf.write("[bootstrap] Launching llama-server alias=" + cfg["served_name"] + " parallel=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\n")
     lf.flush()
@@ -1587,24 +1679,80 @@ def _clear_own_pidfiles():
         except Exception:
             pass
 
-def _find_strata_poly(bin_root, src_repo):
-    for candidate in (
-        os.path.join(bin_root, "strata-poly"),
-        os.path.join(src_repo, "build", "bin", "strata-poly"),
-        os.path.join(src_repo, "build", "strata-poly"),
-        shutil.which("strata-poly"),
-    ):
+def _find_strata_binary(name, bin_root, src_repo, extra_build_dir=None):
+    candidates = [
+        os.path.join(bin_root, name),
+        os.path.join(src_repo, "build", "bin", name),
+        os.path.join(src_repo, "build", name),
+    ]
+    if extra_build_dir:
+        candidates.extend([
+            os.path.join(extra_build_dir, "bin", name),
+            os.path.join(extra_build_dir, name),
+        ])
+    candidates.append(shutil.which(name))
+    for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             os.chmod(candidate, os.stat(candidate).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             return candidate
-    for root_dir in (bin_root, os.path.join(src_repo, "build")):
+    roots = [bin_root, os.path.join(src_repo, "build")]
+    if extra_build_dir:
+        roots.append(extra_build_dir)
+    for root_dir in roots:
         if os.path.isdir(root_dir):
             for dp, _dn, fns in os.walk(root_dir):
-                if "strata-poly" in fns:
-                    p = os.path.join(dp, "strata-poly")
+                if name in fns:
+                    p = os.path.join(dp, name)
                     os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     return p
     return None
+
+def _find_strata_poly(bin_root, src_repo):
+    return _find_strata_binary("strata-poly", bin_root, src_repo)
+
+def _ensure_strata_vision(bin_root, src_repo, use_gpu, lf):
+    vbuild = os.path.join(src_repo, "build-vision-poly")
+    vbin = _find_strata_binary("strata-vision", bin_root, src_repo, extra_build_dir=vbuild)
+    if vbin:
+        lf.write("[bootstrap] Reusing strata-vision binary at " + vbin + "\n")
+        lf.flush()
+        return vbin
+    vsrc = None
+    for cand in (
+        os.path.join(src_repo, "terminal", "tools", "vision"),
+        os.path.join(src_repo, "tools", "vision"),
+    ):
+        if os.path.isfile(os.path.join(cand, "CMakeLists.txt")):
+            vsrc = cand
+            break
+    if not vsrc:
+        raise RuntimeError("PolyStrata strata-vision source folder was not found in " + src_repo)
+    mode_label = "CUDA GPU" if use_gpu else "CPU (0 MiB VRAM)"
+    lf.write("[bootstrap] Compiling PolyStrata strata-vision for " + mode_label + "...\n")
+    lf.flush()
+    cmake_args = [
+        "cmake",
+        "-S",
+        vsrc,
+        "-B",
+        vbuild,
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DSTRATA_VISION_CUDA=" + ("ON" if use_gpu else "OFF"),
+        "-DSTRATA_PORTABLE=OFF",
+    ]
+    if use_gpu:
+        cmake_args.append("-DCMAKE_CUDA_ARCHITECTURES=native")
+    subprocess.check_call(cmake_args, stdout=lf, stderr=lf, shell=False)
+    subprocess.check_call(
+        ["cmake", "--build", vbuild, "--target", "strata-vision", "-j"],
+        stdout=lf,
+        stderr=lf,
+        shell=False,
+    )
+    vbin = _find_strata_binary("strata-vision", bin_root, src_repo, extra_build_dir=vbuild)
+    if not vbin:
+        raise RuntimeError("Failed to compile or locate strata-vision binary.")
+    return vbin
 
 def _collect_poly_lib_dirs(base_env, strata_bin, bin_root):
     dirs = []
@@ -1844,6 +1992,30 @@ def main():
         "lib_dirs": lib_dirs,
         "parallel": int(cfg["max_num_seqs"]),
     }
+    if cfg.get("enable_vision"):
+        _resolved_mmproj, local_mmproj_path = _resolve_and_download_mmproj(cfg, _resolved_gguf_file, hf_tok, lf)
+        if local_mmproj_path:
+            vram_mib = _gpu_min_vram_mib()
+            use_gpu_vision = vram_mib >= 20000
+            vision_bin = _ensure_strata_vision(bin_root, src_repo, use_gpu_vision, lf)
+            vision_cfg = {
+                "exe": vision_bin,
+                "mmproj": local_mmproj_path,
+                "model": local_gguf_path,
+                "gpu": use_gpu_vision,
+                "max_tokens": 1024 if use_gpu_vision else 300,
+            }
+            if not use_gpu_vision:
+                vision_cfg["threads"] = max(1, (os.cpu_count() or 4) // 2)
+            active_cfg["vision"] = vision_cfg
+            lf.write(
+                "[bootstrap] PolyStrata vision enabled ("
+                + ("GPU, max_tokens=1024" if use_gpu_vision else "CPU, max_tokens=300")
+                + ") using "
+                + os.path.basename(local_mmproj_path)
+                + "\n"
+            )
+            lf.flush()
     with open(config_path, "w", encoding="utf-8") as cf:
         json.dump(active_cfg, cf, indent=2)
 
@@ -1890,6 +2062,16 @@ if __name__ == "__main__":
     return body.replace("__HELPERS__", helpers)
 
 
+def _validate_optional_mmproj(cfg: dict[str, Any]) -> str:
+    raw_mp = str(cfg.get("mmproj_file") or "").strip()
+    if not raw_mp:
+        return ""
+    clean_mp = validate_gguf_file(raw_mp)
+    if "mmproj" not in clean_mp.rsplit("/", 1)[-1].lower():
+        raise ValueError("mmproj_file must reference a valid mmproj .gguf file.")
+    return clean_mp
+
+
 def build_remote_llama_launch_code(
     model: str,
     served_name: str,
@@ -1925,6 +2107,8 @@ def build_remote_llama_launch_code(
             "model": clean_model,
             "model_subpath": clean_sub,
             "gguf_file": clean_gguf,
+            "enable_vision": bool(cfg.get("enable_vision", False)),
+            "mmproj_file": _validate_optional_mmproj(cfg),
             "served_name": clean_alias,
             "max_model_len": int(cfg["max_model_len"]),
             "max_num_seqs": int(max_num_seqs),
@@ -1984,6 +2168,8 @@ def build_remote_polystrata_launch_code(
             "model": clean_model,
             "model_subpath": clean_sub,
             "gguf_file": clean_gguf,
+            "enable_vision": bool(cfg.get("enable_vision", False)),
+            "mmproj_file": _validate_optional_mmproj(cfg),
             "served_name": clean_alias,
             "max_model_len": int(cfg["max_model_len"]),
             "max_num_seqs": int(max_num_seqs),

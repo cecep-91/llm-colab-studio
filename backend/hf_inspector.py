@@ -497,7 +497,10 @@ def _collect_gguf_quants(siblings: list[Any]) -> tuple[list[dict[str, Any]], lis
             continue
         basename = rfilename.rsplit("/", 1)[-1]
         if "mmproj" in basename.lower():
-            mmproj_files.append(rfilename)
+            try:
+                mmproj_files.append(validate_gguf_file(rfilename))
+            except ValueError:
+                pass
             continue
         if _LORA_GGUF_RE.search(rfilename):
             continue
@@ -585,6 +588,14 @@ def _collect_gguf_quants(siblings: list[Any]) -> tuple[list[dict[str, Any]], lis
             q["filename"],
         )
     )
+    def _mmproj_rank(path: str) -> tuple[int, int, str]:
+        low = path.rsplit("/", 1)[-1].lower()
+        for idx, tok in enumerate(("bf16", "f16", "fp16", "q8_0", "f32")):
+            if tok in low:
+                return (idx, path.count("/"), path.lower())
+        return (99, path.count("/"), path.lower())
+
+    mmproj_files = sorted(dict.fromkeys(mmproj_files), key=_mmproj_rank)[:16]
     return quants[:MAX_GGUF_QUANTS], mmproj_files, warnings
 
 
@@ -1152,6 +1163,9 @@ def inspect_hf_model(
                 all_config_dirs.add(rf[: -len("/config.json")])
 
         gguf_quants, mmproj_files, gguf_warnings = _collect_gguf_quants(scoped_siblings)
+        if clean_subpath and not mmproj_files:
+            _, root_mmproj, _ = _collect_gguf_quants(siblings)
+            mmproj_files = root_mmproj
         warnings.extend(gguf_warnings)
         gguf_folders = sorted(
             {(q["primary_file"].rsplit("/", 1)[0] if "/" in q["primary_file"] else "") for q in gguf_quants},
@@ -1332,6 +1346,7 @@ def inspect_hf_model(
         "has_multiple_quants": len(gguf_quants) > 1,
         "gguf_quants": gguf_quants,
         "gguf_folders": gguf_folders,
+        "mmproj_files": mmproj_files,
         "selected_gguf_quant": selected_tag,
         "safetensors_variants": safetensors_variants,
         "selected_safetensors_path": selected_st["path"] if selected_st is not None else None,
@@ -1516,6 +1531,19 @@ def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
         key=lambda p: (0 if p == "" else 1, p.lower()),
     )
 
+    clean_mmproj_files: list[str] = []
+    if isinstance(raw.get("mmproj_files"), list):
+        for raw_mp in raw["mmproj_files"][:16]:
+            mp_s = str(raw_mp or "").strip()
+            if not mp_s or "mmproj" not in mp_s.rsplit("/", 1)[-1].lower():
+                continue
+            try:
+                safe_mp = validate_gguf_file(mp_s)
+            except ValueError:
+                continue
+            if safe_mp not in clean_mmproj_files:
+                clean_mmproj_files.append(safe_mp)
+
     clean_warnings = [
         str(w).strip()[:200]
         for w in (raw.get("warnings") if isinstance(raw.get("warnings"), list) else [])[:10]
@@ -1539,6 +1567,7 @@ def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
         "has_multiple_quants": len(clean_quants) > 1,
         "gguf_quants": clean_quants,
         "gguf_folders": clean_gguf_folders,
+        "mmproj_files": clean_mmproj_files,
         "selected_gguf_quant": selected_gguf_quant,
         "safetensors_variants": clean_variants,
         "selected_safetensors_path": sel_st_path,

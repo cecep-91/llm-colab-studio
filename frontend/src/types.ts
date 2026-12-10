@@ -70,6 +70,7 @@ export interface ModelInspection {
   has_multiple_quants: boolean;
   gguf_quants: GgufQuantOption[];
   gguf_folders?: string[];
+  mmproj_files?: string[];
   selected_gguf_quant: string | null;
   safetensors_variants?: SafetensorsVariantOption[];
   selected_safetensors_path?: string | null;
@@ -187,6 +188,8 @@ export interface RuntimeConfig {
   model_subpath?: string;
   gguf_file?: string;
   gguf_quant?: string;
+  mmproj_file?: string;
+  enable_vision?: boolean;
   served_model_name: string;
   max_model_len: number;
   auto_concurrency: boolean;
