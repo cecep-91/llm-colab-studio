@@ -5255,6 +5255,13 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ctrl.build_log_stream_ssh_command("evil")
 
+                with patch.object(ctrl, "_fetch_and_pin_ssh_host_key") as mock_hk:
+                    with ctrl.lock:
+                        ctrl.tunnel_proc = None
+                    with self.assertRaises(RuntimeError):
+                        ctrl.build_log_stream_ssh_command("bootstrap")
+                    mock_hk.assert_not_called()
+
                 if sock_path.exists():
                     sock_path.unlink()
                 srv.bind(str(sock_path))
@@ -5279,6 +5286,213 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
                     ctrl.state["phase"] = prev_phase
                     ctrl.tunnel_proc = prev_tun
                     ctrl._tunnel_bound_session = prev_bound
+
+    def test_hf_subpath_hybrid_variants_and_remote_launch(self):
+        import ast
+        from backend.hf_inspector import inspect_hf_model, sanitize_model_meta
+        from backend.launch_args import parse_hf_model_input, validate_model_subpath
+
+        # 1. Subpath validation and HuggingFace URL parsing
+        self.assertEqual(validate_model_subpath("GGUF/"), "GGUF")
+        self.assertEqual(validate_model_subpath("recompute-20261205/gguf"), "recompute-20261205/gguf")
+        self.assertEqual(validate_model_subpath("   "), "")
+        for bad_sub in ("/etc/passwd", "../escape", "a/../b", "-flag", "a/-flag", "a//b", "has space", "a;id"):
+            with self.assertRaises(ValueError, msg=f"Should reject subpath {bad_sub!r}"):
+                validate_model_subpath(bad_sub)
+
+        self.assertEqual(
+            parse_hf_model_input("https://huggingface.co/joyfox/Qwen3.8-27B-Uncensored-JoyFox-Aggressive/tree/main/GGUF"),
+            ("joyfox/Qwen3.8-27B-Uncensored-JoyFox-Aggressive", "GGUF"),
+        )
+        self.assertEqual(
+            parse_hf_model_input("https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main"),
+            ("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", ""),
+        )
+        self.assertEqual(
+            parse_hf_model_input(
+                "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16",
+                explicit_subpath="fp8/",
+            ),
+            ("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "fp8"),
+        )
+        for bad_url in (
+            "https://evil.example/org/repo/tree/main/GGUF",
+            "https://huggingface.co/org/repo/tree/dev/GGUF",
+            "https://huggingface.co/org/repo/tree/main/../secret",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject URL {bad_url!r}"):
+                parse_hf_model_input(bad_url)
+
+        # 2. Hybrid multi-folder inspection (separate per-folder safetensors sizing, MTP excluded, tree fallback)
+        gib = 1024 ** 3
+
+        def _stream(status: int, body: dict | list):
+            raw = json.dumps(body).encode("utf-8")
+            r = MagicMock()
+            r.status_code = status
+            r.headers = {}
+            r.iter_bytes.return_value = iter([raw])
+            cm = MagicMock()
+            cm.__enter__.return_value = r
+            cm.__exit__.return_value = False
+            return cm
+
+        hybrid_api = {
+            "id": "hybrid-org/Multi-Model",
+            "gated": False,
+            "siblings": [
+                {"rfilename": "Model-Q4_K_M.gguf", "size": int(18.0 * gib)},
+                {"rfilename": "GGUF/mtp-Model-BF16.gguf", "size": int(2.0 * gib)},
+                {"rfilename": "bf16/config.json", "size": 1024},
+                {"rfilename": "bf16/model-00001-of-00002.safetensors", "size": int(34.0 * gib)},
+                {"rfilename": "bf16/model-00002-of-00002.safetensors", "size": int(34.0 * gib)},
+                {"rfilename": "fp8/config.json", "size": 1024},
+                {"rfilename": "fp8/model-00001-of-00002.safetensors", "size": int(18.0 * gib)},
+                {"rfilename": "fp8/model-00002-of-00002.safetensors", "size": int(18.0 * gib)},
+                {"rfilename": "ple-shards/index.json", "size": 256},
+            ],
+        }
+        base_arch = {
+            "architectures": ["LlamaForCausalLM"],
+            "num_hidden_layers": 40,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "max_position_embeddings": 65536,
+            "torch_dtype": "bfloat16",
+        }
+        fp8_arch = {**base_arch, "quantization_config": {"quant_method": "fp8"}}
+        deep_tree = [
+            {"type": "file", "path": "deep/sub/Model-Q6_K.gguf", "size": int(25.0 * gib)},
+        ]
+
+        def _mock_hybrid(method, url, headers=None, **kwargs):
+            if "/api/models/hybrid-org/Multi-Model/tree/main/deep/sub" in url:
+                return _stream(200, deep_tree)
+            if "/api/models/hybrid-org/Multi-Model/tree/main/missing" in url:
+                return _stream(404, {"error": "Not found"})
+            if "/api/models/hybrid-org/Multi-Model" in url:
+                return _stream(200, hybrid_api)
+            if "/hybrid-org/Multi-Model/raw/main/fp8/config.json" in url:
+                return _stream(200, fp8_arch)
+            if "/hybrid-org/Multi-Model/raw/main/bf16/config.json" in url:
+                return _stream(200, base_arch)
+            return _stream(404, {})
+
+        clear_hf_inspect_cache()
+        try:
+            with patch("backend.hf_inspector.httpx.Client", _make_fake_hf_client_cls(_mock_hybrid)):
+                root_insp = inspect_hf_model("hybrid-org/Multi-Model")
+                deep_insp = inspect_hf_model("hybrid-org/Multi-Model", subpath="deep/sub")
+                empty_insp = inspect_hf_model("hybrid-org/Multi-Model", subpath="ple-shards")
+                miss_insp = inspect_hf_model("hybrid-org/Multi-Model", subpath="missing")
+
+            self.assertTrue(root_insp["verified"])
+            self.assertTrue(root_insp["has_gguf"])
+            self.assertTrue(root_insp["has_safetensors"])
+            self.assertEqual([q["primary_file"] for q in root_insp["gguf_quants"]], ["Model-Q4_K_M.gguf"])
+            by_path = {v["path"]: v for v in root_insp["safetensors_variants"]}
+            self.assertEqual(set(by_path.keys()), {"bf16", "fp8"})
+            self.assertAlmostEqual(by_path["bf16"]["size_gib"], 68.0, places=1)
+            self.assertAlmostEqual(by_path["fp8"]["size_gib"], 36.0, places=1)
+            self.assertEqual(by_path["fp8"]["detected_bits"], 8.0)
+
+            clean_meta = sanitize_model_meta(root_insp)
+            self.assertIsNotNone(clean_meta)
+            self.assertEqual(len(clean_meta["safetensors_variants"]), 2)
+            c_fp8 = calculate_concurrency("hybrid-org/Multi-Model", 32768, "H100", engine="vllm", model_meta=clean_meta, model_subpath="fp8")
+            c_bf16 = calculate_concurrency("hybrid-org/Multi-Model", 32768, "H100", engine="vllm", model_meta=clean_meta, model_subpath="bf16")
+            self.assertAlmostEqual(c_fp8["weights_gib"], 36.0, places=1)
+            self.assertAlmostEqual(c_bf16["weights_gib"], 68.0, places=1)
+
+            # Recursive /tree/main fallback discovers unlisted nested GGUF
+            self.assertTrue(deep_insp["subpath_found"])
+            self.assertTrue(deep_insp["has_gguf"])
+            self.assertEqual(deep_insp["gguf_quants"][0]["primary_file"], "deep/sub/Model-Q6_K.gguf")
+
+            # Existing folder with no weights vs missing path
+            self.assertTrue(empty_insp["subpath_found"])
+            self.assertFalse(empty_insp["has_gguf"])
+            self.assertFalse(empty_insp["has_safetensors"])
+            self.assertFalse(miss_insp["subpath_found"])
+        finally:
+            clear_hf_inspect_cache()
+
+        # 3. Remote launch scripts embed valid AST, subfolder snapshot download, and reject traversal
+        for builder, sub in (
+            (build_remote_vllm_launch_code, "fp8"),
+            (build_remote_sglang_launch_code, "fp8"),
+            (build_remote_llama_launch_code, "GGUF"),
+            (build_remote_polystrata_launch_code, "GGUF"),
+        ):
+            script = builder(
+                model="hybrid-org/Multi-Model",
+                served_name="multi",
+                max_num_seqs=1,
+                cfg={"max_model_len": 8192, "model_subpath": sub},
+            )
+            tree = ast.parse(script)
+            runner = next(
+                (
+                    n.value.value
+                    for n in ast.walk(tree)
+                    if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "_RUNNER_CODE" for t in n.targets)
+                ),
+                None,
+            )
+            if runner is not None:
+                ast.parse(runner)
+            self.assertIn(sub, script)
+            if builder in (build_remote_vllm_launch_code, build_remote_sglang_launch_code):
+                self.assertIn('allow_patterns=[subpath + "/**"]', script)
+                self.assertIn("os.path.realpath", script)
+                self.assertIn("/raw/main/", script)
+            with self.assertRaises(ValueError):
+                builder(
+                    model="hybrid-org/Multi-Model",
+                    served_name="multi",
+                    max_num_seqs=1,
+                    cfg={"max_model_len": 8192, "model_subpath": "../evil"},
+                )
+
+        # 4. API endpoints accept HF URL + subpath, persist model_subpath, and clear it on model change
+        with _browser_client() as client:
+            MultiEngineLaunchSecurityAndInspectTests._login_admin(client)
+            ctrl = get_controller()
+            MultiEngineLaunchSecurityAndInspectTests._reset_controller_defaults(ctrl)
+            clear_hf_inspect_cache()
+            try:
+                with patch("backend.hf_inspector.httpx.Client", _make_fake_hf_client_cls(_mock_hybrid)):
+                    r_ins = client.post(
+                        "/api/model/inspect",
+                        json={"model": "https://huggingface.co/hybrid-org/Multi-Model/tree/main/fp8", "engine": "vllm"},
+                    )
+                self.assertEqual(r_ins.status_code, 200)
+                body = r_ins.json()
+                self.assertEqual(body["inspection"]["model_id"], "hybrid-org/Multi-Model")
+                self.assertEqual(body["inspection"]["subpath"], "fp8")
+                self.assertAlmostEqual(body["concurrency"]["weights_gib"], 36.0, places=1)
+
+                r_save = client.post(
+                    "/api/config",
+                    json={"model": "hybrid-org/Multi-Model", "model_subpath": "fp8/"},
+                )
+                self.assertEqual(r_save.status_code, 200)
+                self.assertEqual(r_save.json()["config"]["model_subpath"], "fp8")
+
+                r_chg = client.post("/api/config", json={"model": DEFAULT_MODEL})
+                self.assertEqual(r_chg.status_code, 200)
+                self.assertEqual(r_chg.json()["config"]["model_subpath"], "")
+
+                self.assertEqual(
+                    client.post("/api/config", json={"model_subpath": "../evil"}).status_code,
+                    400,
+                )
+            finally:
+                clear_hf_inspect_cache()
+                MultiEngineLaunchSecurityAndInspectTests._reset_controller_defaults(ctrl)
+                client.post("/api/config", json=ctrl.get_config_snapshot())
 
 
 if __name__ == "__main__":

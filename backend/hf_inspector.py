@@ -20,17 +20,19 @@ from typing import Any
 
 import httpx
 
-from backend.launch_args import validate_gguf_file, validate_model_id
+from backend.launch_args import validate_gguf_file, validate_model_id, validate_model_subpath
 
 HF_BASE_URL = "https://huggingface.co"
 MAX_API_RESPONSE_BYTES = 5 * 1024 * 1024     # 5 MiB cap for /api/models/{id}?blobs=true
 MAX_CONFIG_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB cap for config.json
 MAX_GGUF_QUANTS = 64
+MAX_SAFETENSORS_VARIANTS = 32
+MAX_VARIANT_CONFIG_FETCHES = 6
 HF_INSPECT_CACHE_MAX_ENTRIES = 128
 HF_INSPECT_CACHE_TTL_SECONDS = 300.0         # 5 minutes
 
 _inspect_cache_lock = threading.Lock()
-_inspect_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_inspect_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
 
 
 def clear_hf_inspect_cache() -> None:
@@ -39,12 +41,12 @@ def clear_hf_inspect_cache() -> None:
         _inspect_cache.clear()
 
 
-def _make_cache_key(clean_id: str, clean_token: str) -> tuple[str, str]:
+def _make_cache_key(clean_id: str, clean_subpath: str, clean_token: str) -> tuple[str, str, str]:
     token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
-    return (clean_id, token_hash)
+    return (clean_id, clean_subpath.lower(), token_hash)
 
 
-def _cache_get(key: tuple[str, str]) -> dict[str, Any] | None:
+def _cache_get(key: tuple[str, str, str]) -> dict[str, Any] | None:
     now = time.monotonic()
     with _inspect_cache_lock:
         entry = _inspect_cache.get(key)
@@ -58,7 +60,7 @@ def _cache_get(key: tuple[str, str]) -> dict[str, Any] | None:
         return copy.deepcopy(payload)
 
 
-def _cache_set(key: tuple[str, str], payload: dict[str, Any]) -> None:
+def _cache_set(key: tuple[str, str, str], payload: dict[str, Any]) -> None:
     if not payload.get("verified"):
         return
     now = time.monotonic()
@@ -75,10 +77,16 @@ def _cache_set(key: tuple[str, str], payload: dict[str, Any]) -> None:
             _inspect_cache.popitem(last=False)
 
 _SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+_ST_SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.safetensors$", re.IGNORECASE)
 _LORA_GGUF_RE = re.compile(
     r"(?:^|/)(?:lora|loras|adapter|adapters)/|(?:^|[-_.])lora(?:[-_.]|\.gguf$)",
     re.IGNORECASE,
 )
+_ADAPTER_ST_RE = re.compile(
+    r"(?:^|/)(?:lora|loras|adapter|adapters)/|(?:^|/)adapter_model\.safetensors$",
+    re.IGNORECASE,
+)
+_MTP_GGUF_RE = re.compile(r"(?:^|/)mtp[-_.]", re.IGNORECASE)
 _LEGACY_SUBDIR_RE = re.compile(r"^(?:v1|old|legacy|archive)/", re.IGNORECASE)
 
 # Ordered from most specific to least specific so UD-Q4_K_XL matches before Q4_K, etc.
@@ -211,15 +219,15 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
-def _stream_bounded_json(
+def _stream_bounded_json_any(
     url: str,
     headers: dict[str, str],
     timeout: float,
     max_bytes: int,
     *,
     client: httpx.Client | None = None,
-) -> tuple[int, dict[str, Any] | None]:
-    """GET a JSON object via streaming, aborting immediately if bytes exceed ``max_bytes``."""
+) -> tuple[int, Any | None]:
+    """GET a JSON document via streaming, aborting immediately if bytes exceed ``max_bytes``."""
     stream_ctx = (
         client.stream("GET", url, headers=headers, timeout=timeout)
         if client is not None
@@ -247,7 +255,217 @@ def _stream_bounded_json(
         data = json.loads(buf.decode("utf-8", errors="replace"))
     except Exception:
         return 200, None
-    return 200, (data if isinstance(data, dict) else None)
+    return 200, (data if isinstance(data, (dict, list)) else None)
+
+
+def _stream_bounded_json(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+    *,
+    client: httpx.Client | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    """GET a JSON object via streaming, aborting immediately if bytes exceed ``max_bytes``."""
+    status_code, data = _stream_bounded_json_any(url, headers, timeout, max_bytes, client=client)
+    return status_code, (data if isinstance(data, dict) else None)
+
+
+def _fetch_hf_tree_recursive(
+    model_id: str,
+    subpath: str,
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    client: httpx.Client | None = None,
+) -> tuple[int, list[dict[str, Any]] | None]:
+    """Fetch recursive file listing for a HuggingFace repo or subfolder from fixed origin."""
+    clean_id = validate_model_id(model_id)
+    clean_sub = validate_model_subpath(subpath) if subpath else ""
+    url = (
+        f"{HF_BASE_URL}/api/models/{clean_id}/tree/main/{clean_sub}?recursive=true"
+        if clean_sub
+        else f"{HF_BASE_URL}/api/models/{clean_id}/tree/main?recursive=true"
+    )
+    try:
+        status_code, data = _stream_bounded_json_any(
+            url,
+            headers,
+            timeout,
+            MAX_API_RESPONSE_BYTES,
+            client=client,
+        )
+    except Exception:
+        return 0, None
+    if status_code != 200 or not isinstance(data, list):
+        return status_code, None
+    normalized: list[dict[str, Any]] = []
+    for entry in data:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue
+        path = str(entry.get("path") or "").strip()
+        if not path:
+            continue
+        normalized.append({"rfilename": path, "size": entry.get("size"), "lfs": entry.get("lfs")})
+    return 200, normalized
+
+
+def _infer_precision_from_subpath(subpath: str) -> tuple[float | None, str | None, str | None]:
+    """Fallback dtype/precision label from a safetensors folder name when config.json omits it."""
+    low = subpath.lower()
+    hints: tuple[tuple[str, float, str, str | None], ...] = (
+        ("nvfp4", 4.0, "NVFP4 (4-bit)", "nvfp4"),
+        ("mxfp4", 4.0, "MXFP4 (4-bit)", "mxfp4"),
+        ("fp4", 4.0, "FP4 (4-bit)", "fp4"),
+        ("fp8", 8.0, "FP8 (8-bit)", "fp8"),
+        ("awq", 4.0, "AWQ (4-bit)", "awq"),
+        ("gptq", 4.0, "GPTQ (4-bit)", "gptq"),
+        ("int4", 4.0, "INT4 (4-bit)", "int4"),
+        ("int8", 8.0, "INT8 (8-bit)", "int8"),
+        ("bf16", 16.0, "BF16 (16-bit)", None),
+        ("bfloat16", 16.0, "BF16 (16-bit)", None),
+        ("fp16", 16.0, "FP16 (16-bit)", None),
+        ("f16", 16.0, "FP16 (16-bit)", None),
+        ("float16", 16.0, "FP16 (16-bit)", None),
+        ("fp32", 32.0, "FP32 (32-bit)", None),
+    )
+    for token, bits, label, method in hints:
+        if re.search(rf"(?:^|[^a-z0-9]){re.escape(token)}(?:$|[^a-z0-9])", low):
+            return bits, label, method
+    return None, None, None
+
+
+def _collect_safetensors_variants(
+    siblings: list[Any],
+    model_id: str,
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    preferred_subpath: str,
+    api_data: dict[str, Any],
+    all_config_dirs: set[str],
+    client: httpx.Client | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Group ``.safetensors`` files recursively by parent directory into deployable variants."""
+    raw_groups: dict[str, dict[str, Any]] = {}
+    adapter_groups: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+
+    for item in siblings:
+        if not isinstance(item, dict):
+            continue
+        rfilename = str(item.get("rfilename") or "").strip()
+        if not rfilename.lower().endswith(".safetensors"):
+            continue
+        parent = rfilename.rsplit("/", 1)[0] if "/" in rfilename else ""
+        if parent:
+            try:
+                parent = validate_model_subpath(parent)
+            except ValueError:
+                continue
+        bucket = adapter_groups if _ADAPTER_ST_RE.search(rfilename) else raw_groups
+        entry = bucket.get(parent)
+        if entry is None:
+            entry = {"path": parent, "shard_count": 0, "size_bytes": 0, "declared_totals": {}}
+            bucket[parent] = entry
+        entry["shard_count"] += 1
+        entry["size_bytes"] += _extract_sibling_size(item)
+        sm = _ST_SHARD_RE.match(rfilename)
+        if sm:
+            base_k = sm.group("base").lower()
+            declared = int(sm.group("total"))
+            prev_count, prev_tot = entry["declared_totals"].get(base_k, (0, 0))
+            entry["declared_totals"][base_k] = (prev_count + 1, max(prev_tot, declared))
+
+    groups = raw_groups or adapter_groups
+    if not groups:
+        return [], warnings
+
+    variants: list[dict[str, Any]] = []
+    for parent, entry in groups.items():
+        for found_n, decl_n in entry["declared_totals"].values():
+            if decl_n > 1 and found_n < decl_n:
+                where = f"'{parent}'" if parent else "repository root"
+                warnings.append(
+                    f"Safetensors in {where} appears incomplete ({found_n}/{decl_n} shards found)."
+                )
+        size_bytes = entry["size_bytes"]
+        size_gib = round(size_bytes / (1024.0 ** 3), 2) if size_bytes > 0 else None
+        has_config = parent in all_config_dirs
+        fb_bits, fb_label, fb_method = _infer_precision_from_subpath(parent) if parent else (None, None, None)
+        variants.append(
+            {
+                "path": parent,
+                "label": parent if parent else "root",
+                "shard_count": entry["shard_count"],
+                "size_gib": size_gib,
+                "has_config": has_config,
+                "detected_bits": fb_bits,
+                "precision_label": fb_label,
+                "quant_method": fb_method,
+                "fp8_kv_calibrated": False,
+                "arch_known": False,
+                "arch_summary": None,
+                "kv_params": None,
+                "max_position_embeddings": None,
+            }
+        )
+
+    variants.sort(
+        key=lambda v: (
+            0 if v["path"] == "" else 1,
+            v["size_gib"] if v["size_gib"] is not None else 999999.0,
+            v["path"].lower(),
+        )
+    )
+    variants = variants[:MAX_SAFETENSORS_VARIANTS]
+
+    pref_low = preferred_subpath.lower()
+    fetch_order = sorted(
+        [v for v in variants if v["has_config"] or (v["path"] == "" and len(variants) == 1)],
+        key=lambda v: (
+            0 if (pref_low and v["path"].lower() == pref_low) else 1,
+            0 if "fp8" in v["path"].lower() else 1,
+            0 if v["path"] == "" else 1,
+            v["size_gib"] if v["size_gib"] is not None else 999999.0,
+        ),
+    )[:MAX_VARIANT_CONFIG_FETCHES]
+
+    for v in fetch_order:
+        v_cfg = _fetch_hf_config_json(
+            model_id,
+            headers,
+            min(timeout, 6.0),
+            subpath=v["path"],
+            client=client,
+        )
+        if not v_cfg:
+            continue
+        v["has_config"] = True
+        scope_api = api_data if (v["path"] == "" and len(variants) == 1) else {}
+        label_hint = f"{model_id}/{v['path']}" if v["path"] else model_id
+        d_bits, p_label, fp8_kv, q_method = _detect_safetensors_quant_and_dtype(v_cfg, scope_api, label_hint)
+        if d_bits is None and v["detected_bits"] is not None:
+            d_bits, p_label, q_method = v["detected_bits"], v["precision_label"], v["quant_method"]
+        a_known, a_summary, kv_p, m_pos = _extract_architecture_kv_params(
+            v_cfg,
+            fp8_kv_calibrated=fp8_kv,
+            quant_method=q_method,
+        )
+        v["detected_bits"] = d_bits
+        v["precision_label"] = p_label
+        v["quant_method"] = q_method
+        v["fp8_kv_calibrated"] = fp8_kv
+        v["arch_known"] = a_known
+        v["arch_summary"] = a_summary
+        v["kv_params"] = kv_p
+        v["max_position_embeddings"] = m_pos
+
+    # If single root variant had no byte sizes on siblings, reuse aggregate HF safetensors parameter total
+    if len(variants) == 1 and variants[0]["path"] == "" and variants[0]["size_gib"] is None:
+        variants[0]["size_gib"] = _compute_safetensors_weights_gib(siblings, api_data, variants[0]["detected_bits"])
+
+    return variants, warnings
 
 
 def _extract_sibling_size(sibling: dict[str, Any]) -> int:
@@ -337,6 +555,13 @@ def _collect_gguf_quants(siblings: list[Any]) -> tuple[list[dict[str, Any]], lis
             }
         )
 
+    # Drop auxiliary MTP sidecar GGUF draft heads when full model GGUF checkpoints are present
+    non_mtp = [q for q in quants if not _MTP_GGUF_RE.search(str(q["primary_file"]))]
+    if non_mtp and len(non_mtp) < len(quants):
+        excluded_mtp = len(quants) - len(non_mtp)
+        warnings.append(f"Excluded {excluded_mtp} auxiliary MTP sidecar file(s) from quant list.")
+        quants = non_mtp
+
     # Drop legacy v1/archive duplicate quants when a current non-legacy build with the same quant tag exists
     modern_tags = {
         str(q["quant"]).upper()
@@ -400,6 +625,8 @@ def _detect_safetensors_quant_and_dtype(
         fp8_kv_calibrated = True
 
     quant_method = str(qcfg.get("quant_method") or qcfg.get("quant_type") or "").strip().lower() or None
+    if not quant_method and isinstance(qcfg.get("config_groups"), dict):
+        quant_method = "compressed-tensors"
     detected_bits: float | None = None
     precision_label: str | None = None
 
@@ -422,8 +649,9 @@ def _detect_safetensors_quant_and_dtype(
                 bits = _safe_int(qcfg.get("bits")) or 4
                 detected_bits = float(bits)
                 precision_label = f"BitsAndBytes ({bits}-bit)"
-        elif quant_method == "compressed-tensors":
+        elif quant_method in ("compressed-tensors", "modelopt"):
             bits_found: int | None = None
+            w_type = ""
             groups = qcfg.get("config_groups")
             if isinstance(groups, dict):
                 for grp in groups.values():
@@ -431,13 +659,21 @@ def _detect_safetensors_quant_and_dtype(
                         b = _safe_int(grp["weights"].get("num_bits"))
                         if b:
                             bits_found = b
+                            w_type = str(grp["weights"].get("type") or "").strip().lower()
                             break
-            bits_val = bits_found or _safe_int(qcfg.get("bits")) or 8
-            detected_bits = float(bits_val)
-            if bits_val == 8:
-                precision_label = "FP8 + Calibrated FP8 KV" if fp8_kv_calibrated else "FP8 / W8 (8-bit)"
-            else:
-                precision_label = f"Compressed ({bits_val}-bit)"
+            bits_val = bits_found or _safe_int(qcfg.get("bits"))
+            if bits_val:
+                detected_bits = float(bits_val)
+                if bits_val == 8:
+                    precision_label = "FP8 + Calibrated FP8 KV" if fp8_kv_calibrated else "FP8 / W8 (8-bit)"
+                elif bits_val == 4 and "nvfp4" in low_id:
+                    precision_label = "NVFP4 (4-bit)"
+                elif bits_val == 4 and "mxfp4" in low_id:
+                    precision_label = "MXFP4 (4-bit)"
+                elif bits_val == 4 and w_type == "float":
+                    precision_label = "FP4 (4-bit)"
+                else:
+                    precision_label = f"Compressed ({bits_val}-bit)"
         elif "mxfp4" in quant_method or "fp4" in quant_method:
             detected_bits = 4.0
             precision_label = f"{quant_method.upper()} (4-bit)"
@@ -650,11 +886,14 @@ def _fetch_hf_config_json(
     headers: dict[str, str],
     timeout: float,
     *,
+    subpath: str = "",
     client: httpx.Client | None = None,
 ) -> dict[str, Any] | None:
     """Best-effort bounded fetch of ``config.json`` from fixed huggingface.co origin."""
     clean_id = validate_model_id(model_id)
-    url = f"{HF_BASE_URL}/{clean_id}/raw/main/config.json"
+    clean_sub = validate_model_subpath(subpath) if subpath else ""
+    rel_cfg = f"{clean_sub}/config.json" if clean_sub else "config.json"
+    url = f"{HF_BASE_URL}/{clean_id}/raw/main/{rel_cfg}"
     try:
         status_code, data = _stream_bounded_json(
             url,
@@ -704,20 +943,28 @@ def _base_error_result(
     exists: bool,
     gated: bool,
     error: str,
+    subpath: str = "",
 ) -> dict[str, Any]:
     return {
         "verified": False,
         "exists": exists,
         "gated": gated,
         "model_id": model_id,
+        "subpath": subpath,
+        "subpath_found": None,
         "format": "unknown",
+        "has_gguf": False,
+        "has_safetensors": False,
         "recommended_engine": "vllm",
         "detected_bits": None,
         "precision_label": None,
         "weights_gib": None,
         "has_multiple_quants": False,
         "gguf_quants": [],
+        "gguf_folders": [],
         "selected_gguf_quant": None,
+        "safetensors_variants": [],
+        "selected_safetensors_path": None,
         "arch_known": False,
         "arch_summary": None,
         "kv_params": None,
@@ -727,17 +974,54 @@ def _base_error_result(
     }
 
 
+def _scope_siblings_to_subpath(siblings: list[Any], subpath: str) -> tuple[list[dict[str, Any]], str]:
+    """Filter sibling items to ``subpath`` (exact file or recursive directory prefix), returning canonical case."""
+    sub_low = subpath.lower()
+    prefix_low = sub_low + "/"
+    canonical_sub = subpath
+    dir_scope_low: str | None = None
+    for item in siblings:
+        if not isinstance(item, dict):
+            continue
+        rf = str(item.get("rfilename") or "").strip()
+        rf_low = rf.lower()
+        if rf_low == sub_low:
+            canonical_sub = rf
+            if rf_low.endswith(".safetensors") and "/" in rf:
+                canonical_sub = rf.rsplit("/", 1)[0]
+                dir_scope_low = canonical_sub.lower() + "/"
+            break
+        if rf_low.startswith(prefix_low):
+            canonical_sub = rf[: len(subpath)]
+            break
+
+    matched: list[dict[str, Any]] = []
+    for item in siblings:
+        if not isinstance(item, dict):
+            continue
+        rf = str(item.get("rfilename") or "").strip()
+        rf_low = rf.lower()
+        if dir_scope_low is not None:
+            if rf_low.startswith(dir_scope_low):
+                matched.append(item)
+        elif rf_low == sub_low or rf_low.startswith(prefix_low):
+            matched.append(item)
+    return matched, canonical_sub
+
+
 def inspect_hf_model(
     model_id: str,
     hf_token: str = "",
     timeout: float = 10.0,
+    subpath: str = "",
 ) -> dict[str, Any]:
-    """Inspect a HuggingFace repository for format, quantizations, weight size, and KV/MoE geometry.
+    """Inspect a HuggingFace repository (or nested subpath recursively) for GGUF & safetensors weights.
 
-    Raises ``ValueError`` if ``model_id`` does not match strict ``org/repo`` format.
+    Raises ``ValueError`` if ``model_id`` or ``subpath`` fails strict validation.
     Network errors, 404s, and 401/403 gated errors return a structured dict without crashing.
     """
     clean_id = validate_model_id(model_id)
+    clean_subpath = validate_model_subpath(subpath) if subpath else ""
     clamped_timeout = max(1.0, min(30.0, float(timeout)))
 
     headers = {
@@ -748,7 +1032,7 @@ def inspect_hf_model(
     if clean_token:
         headers["Authorization"] = f"Bearer {clean_token}"
 
-    cache_key = _make_cache_key(clean_id, clean_token)
+    cache_key = _make_cache_key(clean_id, clean_subpath, clean_token)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -814,37 +1098,112 @@ def inspect_hf_model(
         if gated:
             warnings.append("Repository is gated on HuggingFace; ensure HF_TOKEN has accepted access terms.")
 
-        siblings = api_data.get("siblings") if isinstance(api_data.get("siblings"), list) else []
-        gguf_quants, mmproj_files, gguf_warnings = _collect_gguf_quants(siblings)
+        siblings = list(api_data.get("siblings")) if isinstance(api_data.get("siblings"), list) else []
+        subpath_found: bool | None = None
+        resolved_subpath = clean_subpath
+
+        if clean_subpath:
+            scoped_siblings, resolved_subpath = _scope_siblings_to_subpath(siblings, clean_subpath)
+            has_scoped_weights = any(
+                str(s.get("rfilename") or "").lower().endswith((".gguf", ".safetensors"))
+                for s in scoped_siblings
+            )
+            if not has_scoped_weights:
+                tree_status, tree_items = _fetch_hf_tree_recursive(
+                    clean_id,
+                    clean_subpath,
+                    headers,
+                    min(clamped_timeout, 10.0),
+                    client=http_client,
+                )
+                if tree_status == 200 and tree_items:
+                    seen_paths = {str(s.get("rfilename") or "") for s in siblings if isinstance(s, dict)}
+                    for item in tree_items:
+                        if item["rfilename"] not in seen_paths:
+                            siblings.append(item)
+                            seen_paths.add(item["rfilename"])
+                    scoped_siblings, resolved_subpath = _scope_siblings_to_subpath(siblings, clean_subpath)
+            subpath_found = bool(scoped_siblings)
+        else:
+            if len(siblings) >= 1000:
+                tree_status, tree_items = _fetch_hf_tree_recursive(
+                    clean_id,
+                    "",
+                    headers,
+                    min(clamped_timeout, 10.0),
+                    client=http_client,
+                )
+                if tree_status == 200 and tree_items:
+                    seen_paths = {str(s.get("rfilename") or "") for s in siblings if isinstance(s, dict)}
+                    for item in tree_items:
+                        if item["rfilename"] not in seen_paths:
+                            siblings.append(item)
+                            seen_paths.add(item["rfilename"])
+            scoped_siblings = siblings
+
+        all_config_dirs: set[str] = set()
+        for item in siblings:
+            if not isinstance(item, dict):
+                continue
+            rf = str(item.get("rfilename") or "").strip()
+            if rf == "config.json":
+                all_config_dirs.add("")
+            elif rf.endswith("/config.json"):
+                all_config_dirs.add(rf[: -len("/config.json")])
+
+        gguf_quants, mmproj_files, gguf_warnings = _collect_gguf_quants(scoped_siblings)
         warnings.extend(gguf_warnings)
-
-        has_safetensors = any(
-            isinstance(s, dict) and str(s.get("rfilename") or "").lower().endswith(".safetensors")
-            for s in siblings
-        ) or bool(api_data.get("safetensors"))
-
-        has_config_sibling = any(
-            isinstance(s, dict) and str(s.get("rfilename") or "").strip() == "config.json"
-            for s in siblings
+        gguf_folders = sorted(
+            {(q["primary_file"].rsplit("/", 1)[0] if "/" in q["primary_file"] else "") for q in gguf_quants},
+            key=lambda p: (0 if p == "" else 1, p.lower()),
         )
 
-        is_gguf = bool(gguf_quants) and (not has_safetensors or "gguf" in clean_id.lower())
-        if is_gguf:
+        safetensors_variants, st_warnings = _collect_safetensors_variants(
+            scoped_siblings,
+            clean_id,
+            headers,
+            min(clamped_timeout, 8.0),
+            preferred_subpath=resolved_subpath,
+            api_data=api_data,
+            all_config_dirs=all_config_dirs,
+            client=http_client,
+        )
+        warnings.extend(st_warnings)
+
+        has_gguf = bool(gguf_quants)
+        has_safetensors = bool(safetensors_variants) or (not clean_subpath and bool(api_data.get("safetensors")))
+        selected_st: dict[str, Any] | None = None
+        if safetensors_variants:
+            if resolved_subpath:
+                selected_st = next(
+                    (v for v in safetensors_variants if v["path"].lower() == resolved_subpath.lower()),
+                    safetensors_variants[0],
+                )
+            else:
+                selected_st = safetensors_variants[0]
+
+        if has_gguf and not has_safetensors:
             fmt = "gguf"
             recommended_engine = "llama_cpp"
-        elif has_safetensors:
+        elif has_safetensors and not has_gguf:
             fmt = "safetensors"
             recommended_engine = "vllm"
-        elif gguf_quants:
-            fmt = "gguf"
-            recommended_engine = "llama_cpp"
+        elif has_gguf and has_safetensors:
+            hint_str = f"{resolved_subpath} {clean_id}".lower() if resolved_subpath else clean_id.lower()
+            if "gguf" in hint_str:
+                fmt = "gguf"
+                recommended_engine = "llama_cpp"
+            else:
+                fmt = "safetensors"
+                recommended_engine = "vllm"
         else:
             fmt = "unknown"
             recommended_engine = "vllm"
 
-        # Best-effort fetch of config.json (from repo itself, or for GGUF repos from cardData.base_model)
+        # Best-effort fetch of config.json (preferring an already-parsed variant config, then root, then base_model)
         cfg_json: dict[str, Any] = {}
-        if has_config_sibling or fmt == "safetensors":
+        variant_with_arch = next((v for v in safetensors_variants if v.get("arch_known")), None)
+        if not variant_with_arch and ("" in all_config_dirs or (fmt == "safetensors" and not clean_subpath)):
             fetched_cfg = _fetch_hf_config_json(
                 clean_id,
                 headers,
@@ -854,7 +1213,7 @@ def inspect_hf_model(
             if fetched_cfg:
                 cfg_json = fetched_cfg
 
-        if not cfg_json and fmt == "gguf":
+        if not cfg_json and not variant_with_arch and fmt == "gguf":
             card_data = api_data.get("cardData") if isinstance(api_data.get("cardData"), dict) else {}
             raw_base = card_data.get("base_model")
             base_candidate: str | None = None
@@ -889,11 +1248,21 @@ def inspect_hf_model(
         else:
             precision_label = "GGUF"
 
-        arch_known, arch_summary, kv_params, max_pos = _extract_architecture_kv_params(
-            cfg_json,
-            fp8_kv_calibrated=False,
-            quant_method="gguf",
-        )
+        if variant_with_arch and not cfg_json:
+            arch_known = True
+            arch_summary = variant_with_arch["arch_summary"]
+            kv_base = copy.deepcopy(variant_with_arch["kv_params"])
+            if isinstance(kv_base, dict):
+                kv_base["fp8_kv_calibrated"] = False
+                kv_base["quant_method"] = "gguf"
+            kv_params = kv_base
+            max_pos = variant_with_arch["max_position_embeddings"]
+        else:
+            arch_known, arch_summary, kv_params, max_pos = _extract_architecture_kv_params(
+                cfg_json,
+                fp8_kv_calibrated=False,
+                quant_method="gguf",
+            )
         gguf_meta = api_data.get("gguf") if isinstance(api_data.get("gguf"), dict) else {}
         if max_pos is None:
             max_pos = _safe_int(gguf_meta.get("context_length"))
@@ -902,22 +1271,46 @@ def inspect_hf_model(
         if mmproj_files:
             warnings.append(f"Excluded {len(mmproj_files)} vision projector file(s) (mmproj) from quant list.")
     else:
-        detected_bits, precision_label, fp8_kv_calibrated, quant_method = _detect_safetensors_quant_and_dtype(
-            cfg_json,
-            api_data,
-            clean_id,
-        )
-        weights_gib = _compute_safetensors_weights_gib(siblings, api_data, detected_bits)
-        arch_known, arch_summary, kv_params, max_pos = _extract_architecture_kv_params(
-            cfg_json,
-            fp8_kv_calibrated=fp8_kv_calibrated,
-            quant_method=quant_method,
-        )
-        selected_tag = None
+        if selected_st is not None:
+            detected_bits = selected_st["detected_bits"]
+            precision_label = selected_st["precision_label"]
+            weights_gib = selected_st["size_gib"]
+            arch_known = bool(selected_st["arch_known"])
+            arch_summary = selected_st["arch_summary"]
+            kv_params = copy.deepcopy(selected_st["kv_params"])
+            max_pos = selected_st["max_position_embeddings"]
+        else:
+            detected_bits, precision_label, fp8_kv_calibrated, quant_method = _detect_safetensors_quant_and_dtype(
+                cfg_json,
+                api_data,
+                clean_id,
+            )
+            weights_gib = _compute_safetensors_weights_gib(scoped_siblings, api_data, detected_bits)
+            arch_known, arch_summary, kv_params, max_pos = _extract_architecture_kv_params(
+                cfg_json,
+                fp8_kv_calibrated=fp8_kv_calibrated,
+                quant_method=quant_method,
+            )
+        if not arch_known and variant_with_arch is not None:
+            arch_known = True
+            arch_summary = variant_with_arch["arch_summary"]
+            kv_params = copy.deepcopy(variant_with_arch["kv_params"])
+            max_pos = variant_with_arch["max_position_embeddings"]
+        selected_tag = str(_select_default_gguf_quant(gguf_quants)["quant"]) if gguf_quants else None
+        if mmproj_files:
+            warnings.append(f"Excluded {len(mmproj_files)} vision projector file(s) (mmproj) from quant list.")
         if fmt == "unknown":
-            warnings.append("No .gguf or .safetensors weight files were detected in this repository.")
+            if clean_subpath:
+                if subpath_found:
+                    warnings.append(
+                        f"Path '{resolved_subpath}' exists ({len(scoped_siblings)} file(s)) but contains no .gguf or .safetensors weight files."
+                    )
+                else:
+                    warnings.append(f"Path '{clean_subpath}' was not found in repository '{clean_id}'.")
+            else:
+                warnings.append("No .gguf or .safetensors weight files were detected in this repository.")
 
-    if not arch_known:
+    if not arch_known and fmt != "unknown":
         warnings.append(
             "Architecture KV-cache geometry (layers/heads) could not be verified from config.json."
         )
@@ -927,14 +1320,21 @@ def inspect_hf_model(
         "exists": True,
         "gated": gated,
         "model_id": clean_id,
+        "subpath": resolved_subpath,
+        "subpath_found": subpath_found,
         "format": fmt,
+        "has_gguf": has_gguf,
+        "has_safetensors": has_safetensors,
         "recommended_engine": recommended_engine,
         "detected_bits": detected_bits,
         "precision_label": precision_label,
         "weights_gib": weights_gib,
-        "has_multiple_quants": fmt == "gguf" and len(gguf_quants) > 1,
+        "has_multiple_quants": len(gguf_quants) > 1,
         "gguf_quants": gguf_quants,
+        "gguf_folders": gguf_folders,
         "selected_gguf_quant": selected_tag,
+        "safetensors_variants": safetensors_variants,
+        "selected_safetensors_path": selected_st["path"] if selected_st is not None else None,
         "arch_known": arch_known,
         "arch_summary": arch_summary,
         "kv_params": kv_params,
@@ -944,6 +1344,41 @@ def inspect_hf_model(
     }
     _cache_set(cache_key, result)
     return result
+
+
+def _sanitize_kv_params(raw_kv: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_kv, dict):
+        return None
+    n_layers = _safe_int(raw_kv.get("num_hidden_layers"))
+    full_layers = _safe_int(raw_kv.get("full_attention_layers")) or n_layers
+    kv_heads = _safe_int(raw_kv.get("num_key_value_heads"))
+    head_dim = _safe_int(raw_kv.get("head_dim"))
+    is_mla = bool(raw_kv.get("is_mla", False))
+    mla_kv_dim = _safe_int(raw_kv.get("mla_kv_dim")) if is_mla else None
+    if not (n_layers and full_layers and ((kv_heads and head_dim) or (is_mla and mla_kv_dim))):
+        return None
+    lin_layers = max(0, int(raw_kv.get("linear_attention_layers") or 0))
+    lin_state = float(raw_kv.get("linear_state_gib_per_seq") or 0.0)
+    lin_state = round(max(0.0, min(16.0, lin_state)), 4)
+    is_moe = bool(raw_kv.get("is_moe", False))
+    active_ratio_raw = _safe_float(raw_kv.get("active_param_ratio"))
+    active_ratio = round(min(1.0, max(0.05, active_ratio_raw)), 4) if (is_moe and active_ratio_raw) else 1.0
+    return {
+        "num_hidden_layers": min(512, n_layers),
+        "full_attention_layers": min(512, full_layers),
+        "linear_attention_layers": min(512, lin_layers),
+        "num_key_value_heads": min(512, kv_heads or 1),
+        "head_dim": min(4096, head_dim or mla_kv_dim or 1),
+        "is_mla": is_mla,
+        "mla_kv_dim": min(8192, mla_kv_dim) if mla_kv_dim else None,
+        "fp8_kv_calibrated": bool(raw_kv.get("fp8_kv_calibrated", False)),
+        "linear_state_gib_per_seq": lin_state,
+        "quant_method": str(raw_kv.get("quant_method") or "").strip()[:32] or None,
+        "is_moe": is_moe,
+        "active_param_ratio": active_ratio,
+        "num_experts_per_tok": _safe_int(raw_kv.get("num_experts_per_tok")) if is_moe else None,
+        "num_local_experts": _safe_int(raw_kv.get("num_local_experts")) if is_moe else None,
+    }
 
 
 def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
@@ -1023,38 +1458,63 @@ def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
                 )
             ]
 
-    clean_kv: dict[str, Any] | None = None
-    raw_kv = raw.get("kv_params")
-    if isinstance(raw_kv, dict):
-        n_layers = _safe_int(raw_kv.get("num_hidden_layers"))
-        full_layers = _safe_int(raw_kv.get("full_attention_layers")) or n_layers
-        kv_heads = _safe_int(raw_kv.get("num_key_value_heads"))
-        head_dim = _safe_int(raw_kv.get("head_dim"))
-        is_mla = bool(raw_kv.get("is_mla", False))
-        mla_kv_dim = _safe_int(raw_kv.get("mla_kv_dim")) if is_mla else None
-        if n_layers and full_layers and ((kv_heads and head_dim) or (is_mla and mla_kv_dim)):
-            lin_layers = max(0, int(raw_kv.get("linear_attention_layers") or 0))
-            lin_state = float(raw_kv.get("linear_state_gib_per_seq") or 0.0)
-            lin_state = round(max(0.0, min(16.0, lin_state)), 4)
-            is_moe = bool(raw_kv.get("is_moe", False))
-            active_ratio_raw = _safe_float(raw_kv.get("active_param_ratio"))
-            active_ratio = round(min(1.0, max(0.05, active_ratio_raw)), 4) if (is_moe and active_ratio_raw) else 1.0
-            clean_kv = {
-                "num_hidden_layers": min(512, n_layers),
-                "full_attention_layers": min(512, full_layers),
-                "linear_attention_layers": min(512, lin_layers),
-                "num_key_value_heads": min(512, kv_heads or 1),
-                "head_dim": min(4096, head_dim or mla_kv_dim or 1),
-                "is_mla": is_mla,
-                "mla_kv_dim": min(8192, mla_kv_dim) if mla_kv_dim else None,
-                "fp8_kv_calibrated": bool(raw_kv.get("fp8_kv_calibrated", False)),
-                "linear_state_gib_per_seq": lin_state,
-                "quant_method": str(raw_kv.get("quant_method") or "").strip()[:32] or None,
-                "is_moe": is_moe,
-                "active_param_ratio": active_ratio,
-                "num_experts_per_tok": _safe_int(raw_kv.get("num_experts_per_tok")) if is_moe else None,
-                "num_local_experts": _safe_int(raw_kv.get("num_local_experts")) if is_moe else None,
-            }
+    clean_kv = _sanitize_kv_params(raw.get("kv_params"))
+    raw_subpath = str(raw.get("subpath") or "").strip()
+    try:
+        clean_subpath = validate_model_subpath(raw_subpath) if raw_subpath else ""
+    except ValueError:
+        clean_subpath = ""
+    raw_sub_found = raw.get("subpath_found")
+    clean_sub_found = bool(raw_sub_found) if isinstance(raw_sub_found, bool) else None
+
+    clean_variants: list[dict[str, Any]] = []
+    raw_variants = raw.get("safetensors_variants")
+    if isinstance(raw_variants, list):
+        for item in raw_variants[:MAX_SAFETENSORS_VARIANTS]:
+            if not isinstance(item, dict):
+                continue
+            v_path_raw = str(item.get("path") or "").strip()
+            try:
+                v_path = validate_model_subpath(v_path_raw) if v_path_raw else ""
+            except ValueError:
+                continue
+            v_size = _safe_float(item.get("size_gib"))
+            v_bits = _safe_float(item.get("detected_bits"))
+            v_shards = _safe_int(item.get("shard_count")) or 1
+            v_kv = _sanitize_kv_params(item.get("kv_params"))
+            v_max_pos = _safe_int(item.get("max_position_embeddings"))
+            clean_variants.append(
+                {
+                    "path": v_path,
+                    "label": v_path if v_path else "root",
+                    "shard_count": min(1024, v_shards),
+                    "size_gib": round(min(4000.0, v_size), 2) if v_size is not None else None,
+                    "has_config": bool(item.get("has_config", False)),
+                    "detected_bits": round(min(64.0, v_bits), 2) if v_bits is not None else None,
+                    "precision_label": str(item.get("precision_label") or "").strip()[:80] or None,
+                    "quant_method": str(item.get("quant_method") or "").strip()[:32] or None,
+                    "fp8_kv_calibrated": bool(item.get("fp8_kv_calibrated", False)),
+                    "arch_known": bool(v_kv is not None),
+                    "arch_summary": str(item.get("arch_summary") or "").strip()[:160] or None,
+                    "kv_params": v_kv,
+                    "max_position_embeddings": min(10_000_000, v_max_pos) if v_max_pos is not None else None,
+                }
+            )
+
+    raw_sel_st = raw.get("selected_safetensors_path")
+    sel_st_path: str | None = None
+    if isinstance(raw_sel_st, str):
+        try:
+            sel_st_path = validate_model_subpath(raw_sel_st) if raw_sel_st.strip() else ""
+        except ValueError:
+            sel_st_path = None
+    elif clean_variants:
+        sel_st_path = clean_variants[0]["path"]
+
+    clean_gguf_folders = sorted(
+        {(q["primary_file"].rsplit("/", 1)[0] if "/" in q["primary_file"] else "") for q in clean_quants},
+        key=lambda p: (0 if p == "" else 1, p.lower()),
+    )
 
     clean_warnings = [
         str(w).strip()[:200]
@@ -1067,14 +1527,21 @@ def sanitize_model_meta(raw: Any) -> dict[str, Any] | None:
         "exists": bool(raw.get("exists", False)),
         "gated": bool(raw.get("gated", False)),
         "model_id": clean_model_id,
+        "subpath": clean_subpath,
+        "subpath_found": clean_sub_found,
         "format": fmt,
+        "has_gguf": bool(raw.get("has_gguf")) or bool(clean_quants),
+        "has_safetensors": bool(raw.get("has_safetensors")) or bool(clean_variants) or fmt == "safetensors",
         "recommended_engine": rec_engine,
         "detected_bits": detected_bits,
         "precision_label": precision_label,
         "weights_gib": weights_gib,
-        "has_multiple_quants": fmt == "gguf" and len(clean_quants) > 1,
+        "has_multiple_quants": len(clean_quants) > 1,
         "gguf_quants": clean_quants,
+        "gguf_folders": clean_gguf_folders,
         "selected_gguf_quant": selected_gguf_quant,
+        "safetensors_variants": clean_variants,
+        "selected_safetensors_path": sel_st_path,
         "arch_known": bool(clean_kv is not None),
         "arch_summary": arch_summary,
         "kv_params": clean_kv,

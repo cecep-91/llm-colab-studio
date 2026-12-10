@@ -76,7 +76,9 @@ from backend.launch_args import (
     get_allowed_args_schema,
     normalize_engine,
     parse_and_validate_full_command,
+    parse_hf_model_input,
     validate_model_id,
+    validate_model_subpath,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -648,6 +650,7 @@ async def api_state(user: User = Depends(current_active_user)):
 
 class ModelInspectPayload(BaseModel):
     model: str
+    subpath: str | None = None
     gguf_quant: str | None = None
     engine: str | None = None
     max_model_len: int | None = None
@@ -669,7 +672,7 @@ async def api_model_inspect(
 ):
     response.headers["Cache-Control"] = "no-store"
     try:
-        clean_model = validate_model_id(payload.model)
+        clean_model, clean_subpath = parse_hf_model_input(payload.model, payload.subpath)
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
@@ -682,7 +685,7 @@ async def api_model_inspect(
         vm = dict(remote.get("vm") or {})
         sessions = list(ctrl.state.get("sessions") or [])
 
-    inspection = await asyncio.to_thread(inspect_hf_model, clean_model, hf_token)
+    inspection = await asyncio.to_thread(inspect_hf_model, clean_model, hf_token, 10.0, clean_subpath)
 
     try:
         eff_engine = (
@@ -726,6 +729,7 @@ async def api_model_inspect(
         engine=eff_engine,
         model_meta=inspection if inspection.get("verified") else None,
         gguf_quant=eff_gguf_quant,
+        model_subpath=inspection.get("selected_safetensors_path") if inspection.get("verified") else (clean_subpath or None),
         kv_cache_dtype=eff_kv_dtype,
         detected_ram_gib=vm.get("ram_total_gib"),
         enable_ram_offload=eff_ram_offload,
@@ -846,9 +850,18 @@ async def api_concurrency_preview(
     if payload.get("kv_cache_dtype") is not None:
         kv_cache_dtype = str(payload["kv_cache_dtype"]).strip() or None
 
-    gguf_quant = payload.get("gguf_quant")
-    if gguf_quant is None:
-        gguf_quant = payload.get("gguf_file") or cfg.get("gguf_quant") or cfg.get("gguf_file") or None
+    raw_subpath = payload.get("model_subpath")
+    if raw_subpath is None:
+        model_subpath = str(cfg.get("model_subpath") or "") or None
+    else:
+        try:
+            model_subpath = validate_model_subpath(str(raw_subpath)) or None
+        except ValueError as ve:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    gguf_quant = payload.get("gguf_file") or payload.get("gguf_quant")
+    if not gguf_quant:
+        gguf_quant = cfg.get("gguf_file") or cfg.get("gguf_quant") or None
 
     enable_ram_offload = (
         bool(payload["enable_ram_offload"])
@@ -882,6 +895,7 @@ async def api_concurrency_preview(
         engine=engine_name,
         model_meta=model_meta,
         gguf_quant=str(gguf_quant) if gguf_quant else None,
+        model_subpath=model_subpath,
         kv_cache_dtype=kv_cache_dtype,
         detected_ram_gib=detected_ram_gib,
         enable_ram_offload=enable_ram_offload,

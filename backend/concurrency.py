@@ -222,13 +222,46 @@ def _resolve_kv_bytes_and_label(
     return 2.0, "Unquantized BF16 KV (16-bit)"
 
 
+def _select_safetensors_variant(
+    model_meta: dict[str, Any] | None,
+    model_subpath: str | None,
+) -> dict[str, Any] | None:
+    if not isinstance(model_meta, dict):
+        return None
+    variants = model_meta.get("safetensors_variants")
+    if not isinstance(variants, list) or not variants:
+        return None
+    target = (
+        model_subpath.strip().rstrip("/").lower()
+        if model_subpath is not None and model_subpath.strip()
+        else (
+            str(model_meta.get("selected_safetensors_path")).strip().rstrip("/").lower()
+            if isinstance(model_meta.get("selected_safetensors_path"), str)
+            else None
+        )
+    )
+    if target is not None:
+        for v in variants:
+            if isinstance(v, dict) and str(v.get("path") or "").strip().rstrip("/").lower() == target:
+                return v
+    return variants[0] if isinstance(variants[0], dict) else None
+
+
 def _resolve_meta_weights_gib(
     engine: str,
     model_meta: dict[str, Any] | None,
     gguf_quant: str | None,
+    model_subpath: str | None = None,
 ) -> float | None:
     if not isinstance(model_meta, dict):
         return None
+
+    if engine in ("vllm", "sglang"):
+        variant = _select_safetensors_variant(model_meta, model_subpath)
+        if variant is not None:
+            vsz = variant.get("size_gib")
+            if isinstance(vsz, (int, float)) and vsz > 0:
+                return round(float(vsz), 2)
 
     if engine in ("llama_cpp", "polystrata") or model_meta.get("format") == "gguf":
         quants = model_meta.get("gguf_quants")
@@ -239,12 +272,18 @@ def _resolve_meta_weights_gib(
                 for q in quants:
                     if not isinstance(q, dict):
                         continue
-                    q_tag = str(q.get("quant") or "").strip().lower()
                     q_file = str(q.get("filename") or "").strip().lower()
                     q_primary = str(q.get("primary_file") or "").strip().lower()
-                    if target in (q_tag, q_file, q_primary):
+                    if target in (q_file, q_primary):
                         matched = q
                         break
+                if matched is None:
+                    for q in quants:
+                        if not isinstance(q, dict):
+                            continue
+                        if target == str(q.get("quant") or "").strip().lower():
+                            matched = q
+                            break
             if matched is None:
                 matched = quants[0] if isinstance(quants[0], dict) else None
             if matched is not None:
@@ -657,6 +696,7 @@ def calculate_concurrency(
     engine: str = "vllm",
     model_meta: dict[str, Any] | None = None,
     gguf_quant: str | None = None,
+    model_subpath: str | None = None,
     kv_cache_dtype: str | None = None,
     detected_ram_gib: float | None = None,
     enable_ram_offload: bool = False,
@@ -713,8 +753,13 @@ def calculate_concurrency(
         active_param_ratio = float(curated_prof["active_param_ratio"])
         min_kv_denom = 0.25
     elif meta_matches and model_meta is not None:
-        resolved_weights = _resolve_meta_weights_gib(eng, model_meta, gguf_quant)
-        kv_params = model_meta.get("kv_params") if isinstance(model_meta.get("kv_params"), dict) else None
+        selected_variant = _select_safetensors_variant(model_meta, model_subpath) if eng in ("vllm", "sglang") else None
+        resolved_weights = _resolve_meta_weights_gib(eng, model_meta, gguf_quant, model_subpath=model_subpath)
+        kv_params = (
+            selected_variant.get("kv_params")
+            if isinstance(selected_variant, dict) and isinstance(selected_variant.get("kv_params"), dict)
+            else (model_meta.get("kv_params") if isinstance(model_meta.get("kv_params"), dict) else None)
+        )
         full_attn_layers_raw = (kv_params or {}).get("full_attention_layers")
         kv_heads_raw = (kv_params or {}).get("num_key_value_heads")
         head_dim_raw = (kv_params or {}).get("head_dim")

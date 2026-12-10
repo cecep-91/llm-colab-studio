@@ -20,6 +20,22 @@ export interface GgufQuantOption {
   bits_per_weight: number | null;
 }
 
+export interface SafetensorsVariantOption {
+  path: string;
+  label: string;
+  shard_count: number;
+  size_gib: number | null;
+  has_config: boolean;
+  detected_bits: number | null;
+  precision_label: string | null;
+  quant_method: string | null;
+  fp8_kv_calibrated: boolean;
+  arch_known: boolean;
+  arch_summary: string | null;
+  kv_params: ModelKvParams | null;
+  max_position_embeddings: number | null;
+}
+
 export interface ModelKvParams {
   num_hidden_layers: number;
   full_attention_layers: number;
@@ -42,14 +58,21 @@ export interface ModelInspection {
   exists: boolean;
   gated: boolean;
   model_id: string;
+  subpath?: string;
+  subpath_found?: boolean | null;
   format: "gguf" | "safetensors" | "unknown";
+  has_gguf?: boolean;
+  has_safetensors?: boolean;
   recommended_engine: EngineId;
   detected_bits: number | null;
   precision_label: string | null;
   weights_gib: number | null;
   has_multiple_quants: boolean;
   gguf_quants: GgufQuantOption[];
+  gguf_folders?: string[];
   selected_gguf_quant: string | null;
+  safetensors_variants?: SafetensorsVariantOption[];
+  selected_safetensors_path?: string | null;
   arch_known: boolean;
   arch_summary: string | null;
   kv_params: ModelKvParams | null;
@@ -161,6 +184,7 @@ export interface RuntimeConfig {
   high_mem: boolean;
   strict_hardware: boolean;
   model: string;
+  model_subpath?: string;
   gguf_file?: string;
   gguf_quant?: string;
   served_model_name: string;

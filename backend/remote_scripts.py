@@ -11,6 +11,7 @@ from backend.launch_args import (
     validate_extra_args,
     validate_gguf_file,
     validate_model_id,
+    validate_model_subpath,
     validate_served_model_name,
 )
 
@@ -222,6 +223,7 @@ def _resolve_and_download_gguf(cfg, hf_tok, lf):
     local_dir = os.path.join("/content/models", safe_repo_dir)
     os.makedirs(local_dir, exist_ok=True)
     gguf_file = str(cfg.get("gguf_file") or "").strip()
+    model_subpath = str(cfg.get("model_subpath") or "").strip().rstrip("/")
 
     lora_re = re.compile(cfg["gguf_lora_re"], re.IGNORECASE)
     legacy_re = re.compile(cfg["gguf_legacy_re"], re.IGNORECASE)
@@ -229,6 +231,7 @@ def _resolve_and_download_gguf(cfg, hf_tok, lf):
 
     if not gguf_file:
         api = HfApi(token=hf_tok or None)
+        sub_low = model_subpath.lower()
         repo_files = [
             f for f in api.list_repo_files(cfg["model"])
             if f.lower().endswith(".gguf")
@@ -237,9 +240,11 @@ def _resolve_and_download_gguf(cfg, hf_tok, lf):
             and not f.startswith(("/", "-"))
             and ".." not in f
             and "//" not in f
+            and (not sub_low or f.lower() == sub_low or f.lower().startswith(sub_low + "/"))
         ]
         if not repo_files:
-            raise RuntimeError("No .gguf files found in HuggingFace repository " + cfg["model"])
+            scope_note = (" under '" + model_subpath + "'") if model_subpath else ""
+            raise RuntimeError("No .gguf files found" + scope_note + " in HuggingFace repository " + cfg["model"])
         modern_files = [f for f in repo_files if not legacy_re.match(f)]
         if modern_files:
             repo_files = modern_files
@@ -287,6 +292,48 @@ def _resolve_and_download_gguf(cfg, hf_tok, lf):
     if not local_gguf_path.startswith(os.path.realpath(local_dir) + os.sep):
         raise RuntimeError("Resolved GGUF path escapes model download directory.")
     return gguf_file, local_gguf_path
+""".strip()
+
+_REMOTE_HF_SAFETENSORS_SUBPATH_HELPER = r"""
+def _resolve_and_download_safetensors_subpath(cfg, hf_tok, lf, env=None):
+    import importlib.util as _ilu, re as _re
+    subpath = str(cfg.get("model_subpath") or "").strip().rstrip("/")
+    if not subpath:
+        return None
+    if subpath.startswith(("/", "-")) or ".." in subpath or "//" in subpath:
+        raise RuntimeError("Unsafe model_subpath rejected: " + subpath)
+    if _ilu.find_spec("huggingface_hub") is None:
+        lf.write("[bootstrap] Installing huggingface_hub for subfolder snapshot download...\n")
+        lf.flush()
+        inst = (
+            ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
+            if shutil.which("uv")
+            else ["pip", "install", "-qU", "huggingface_hub"]
+        )
+        subprocess.check_call(inst, stdout=lf, stderr=lf, env=env, shell=False)
+    from huggingface_hub import snapshot_download
+    safe_repo_dir = _re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["model"])
+    local_root = os.path.realpath(os.path.join("/content/models", safe_repo_dir))
+    os.makedirs(local_root, exist_ok=True)
+    lf.write("[bootstrap] Downloading safetensors subfolder " + cfg["model"] + "/" + subpath + "...\n")
+    lf.flush()
+    snapshot_download(
+        repo_id=cfg["model"],
+        allow_patterns=[subpath + "/**"],
+        local_dir=local_root,
+        token=hf_tok or None,
+    )
+    local_variant = os.path.realpath(os.path.join(local_root, subpath))
+    if not local_variant.startswith(local_root + os.sep) or not os.path.isdir(local_variant):
+        raise RuntimeError("Subfolder '" + subpath + "' was not found after downloading from " + cfg["model"])
+    has_st = any(name.lower().endswith(".safetensors") for name in os.listdir(local_variant))
+    if not has_st:
+        raise RuntimeError("Subfolder '" + subpath + "' in " + cfg["model"] + " contains no .safetensors files.")
+    if not os.path.isfile(os.path.join(local_variant, "config.json")):
+        raise RuntimeError("Subfolder '" + subpath + "' in " + cfg["model"] + " is missing config.json.")
+    lf.write("[bootstrap] Safetensors subfolder ready at " + local_variant + "\n")
+    lf.flush()
+    return local_variant
 """.strip()
 
 _REMOTE_PID_HELPERS = """
@@ -775,11 +822,14 @@ def build_remote_vllm_launch_code(
         port=8000,
     )
     clean_model = validate_model_id(model)
+    raw_sub = str(cfg.get("model_subpath") or "").strip()
+    clean_sub = validate_model_subpath(raw_sub) if raw_sub else ""
     clean_alias = validate_served_model_name(served_name)
     extra_tokens = validate_extra_args("vllm", raw_extra)
     payload = json.dumps(
         {
             "model": clean_model,
+            "model_subpath": clean_sub,
             "served_name": clean_alias,
             "max_model_len": int(cfg["max_model_len"]),
             "max_num_seqs": int(max_num_seqs),
@@ -831,11 +881,13 @@ def main():
     extra_tokens = list(cfg["extra_tokens"])
     has_explicit_quant = "--quantization" in extra_tokens or "--dtype" in extra_tokens
     has_prebaked_quant = has_explicit_quant
+    model_subpath = str(cfg.get("model_subpath") or "").strip().rstrip("/")
+    cfg_rel_path = (model_subpath + "/config.json") if model_subpath else "config.json"
     is_qwen4 = "qwen4" in cfg["model"].lower()
     try:
         hdrs = {"Authorization": "Bearer " + hf_tok} if hf_tok else {}
         remote_cfg = _fetch_bounded_json(
-            "https://huggingface.co/" + cfg["model"] + "/raw/main/config.json",
+            "https://huggingface.co/" + cfg["model"] + "/raw/main/" + cfg_rel_path,
             headers=hdrs,
             timeout=12,
             max_bytes=1024 * 1024,
@@ -955,9 +1007,12 @@ def main():
     driver_cuda, torch_cuda, gpu_cc = _detect_cuda_ptx_mismatch(vllm_py)
     ptx_mismatch_notes = []
 
+    local_variant_dir = _resolve_and_download_safetensors_subpath(cfg, hf_tok, lf, env=env)
     cmd = list(cfg["cmd_argv"])
     if cmd and cmd[0] == "vllm":
         cmd[0] = vllm_bin
+    if local_variant_dir and len(cmd) >= 3 and cmd[1] == "serve":
+        cmd[2] = local_variant_dir
     if "--tensor-parallel-size" not in cmd:
         cmd.extend(["--tensor-parallel-size", "1"])
     if "--kv-cache-dtype" not in cmd:
@@ -997,7 +1052,7 @@ if __name__ == "__main__":
         _clear_own_pidfiles()
         raise SystemExit(1)
 """.strip()
-    return body.replace("__HELPERS__", _REMOTE_SAFE_JSON_FETCH_HELPER)
+    return body.replace("__HELPERS__", _REMOTE_SAFE_JSON_FETCH_HELPER + "\n\n" + _REMOTE_HF_SAFETENSORS_SUBPATH_HELPER)
 
 
 def build_remote_sglang_launch_code(
@@ -1023,10 +1078,13 @@ def build_remote_sglang_launch_code(
         port=8000,
     )
     clean_model = validate_model_id(model)
+    raw_sub = str(cfg.get("model_subpath") or "").strip()
+    clean_sub = validate_model_subpath(raw_sub) if raw_sub else ""
     clean_alias = validate_served_model_name(served_name)
     payload = json.dumps(
         {
             "model": clean_model,
+            "model_subpath": clean_sub,
             "served_name": clean_alias,
             "max_model_len": int(cfg["max_model_len"]),
             "max_num_seqs": int(max_num_seqs),
@@ -1075,11 +1133,13 @@ def main():
     hf_tok = str(env.get("HF_TOKEN", "") or "")
     lf = sys.stdout
 
+    model_subpath = str(cfg.get("model_subpath") or "").strip().rstrip("/")
+    cfg_rel_path = (model_subpath + "/config.json") if model_subpath else "config.json"
     is_qwen4 = "qwen4" in cfg["model"].lower()
     try:
         hdrs = {"Authorization": "Bearer " + hf_tok} if hf_tok else {}
         remote_cfg = _fetch_bounded_json(
-            "https://huggingface.co/" + cfg["model"] + "/raw/main/config.json",
+            "https://huggingface.co/" + cfg["model"] + "/raw/main/" + cfg_rel_path,
             headers=hdrs,
             timeout=12,
             max_bytes=1024 * 1024,
@@ -1171,9 +1231,14 @@ def main():
     if not env.get("CUDA_HOME") and os.path.isdir("/usr/local/cuda"):
         env["CUDA_HOME"] = "/usr/local/cuda"
 
+    local_variant_dir = _resolve_and_download_safetensors_subpath(cfg, hf_tok, lf, env=env)
     safe_cmd = list(cfg["cmd_argv"])
     if safe_cmd and safe_cmd[0] == "python3":
         safe_cmd[0] = venv_py
+    if local_variant_dir and "--model-path" in safe_cmd:
+        mp_idx = safe_cmd.index("--model-path")
+        if mp_idx + 1 < len(safe_cmd):
+            safe_cmd[mp_idx + 1] = local_variant_dir
 
     # SGLang 1.0+ replaced --disable-cuda-graph with separate decode/prefill flags
     if "--disable-cuda-graph" in safe_cmd:
@@ -1244,7 +1309,7 @@ if __name__ == "__main__":
         _clear_own_pidfiles()
         raise SystemExit(1)
 """.strip()
-    return body.replace("__HELPERS__", _REMOTE_SAFE_JSON_FETCH_HELPER)
+    return body.replace("__HELPERS__", _REMOTE_SAFE_JSON_FETCH_HELPER + "\n\n" + _REMOTE_HF_SAFETENSORS_SUBPATH_HELPER)
 
 def _build_detached_launcher_code(
     *,
@@ -1852,10 +1917,13 @@ def build_remote_llama_launch_code(
         local_model_path=_LOCAL_GGUF_PLACEHOLDER,
     )
     clean_model = validate_model_id(model)
+    raw_sub = str(cfg.get("model_subpath") or "").strip()
+    clean_sub = validate_model_subpath(raw_sub) if raw_sub else ""
     clean_alias = validate_served_model_name(served_name)
     payload = json.dumps(
         {
             "model": clean_model,
+            "model_subpath": clean_sub,
             "gguf_file": clean_gguf,
             "served_name": clean_alias,
             "max_model_len": int(cfg["max_model_len"]),
@@ -1908,10 +1976,13 @@ def build_remote_polystrata_launch_code(
         gguf_file=clean_gguf or None,
     )
     clean_model = validate_model_id(model)
+    raw_sub = str(cfg.get("model_subpath") or "").strip()
+    clean_sub = validate_model_subpath(raw_sub) if raw_sub else ""
     clean_alias = validate_served_model_name(served_name)
     payload = json.dumps(
         {
             "model": clean_model,
+            "model_subpath": clean_sub,
             "gguf_file": clean_gguf,
             "served_name": clean_alias,
             "max_model_len": int(cfg["max_model_len"]),

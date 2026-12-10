@@ -8,6 +8,7 @@ import {
   Calculator,
   Check,
   Cpu,
+  FolderOpen,
   Gauge,
   HardDrive,
   Layers,
@@ -19,6 +20,7 @@ import {
   Search,
   ShieldCheck,
   Undo2,
+  X,
 } from "lucide-react";
 import type {
   AppSnapshot,
@@ -31,6 +33,7 @@ import type {
   ModelInspectResponse,
   ModelInspection,
   ParsedLaunchCommand,
+  SafetensorsVariantOption,
 } from "@/types";
 import { apiRequest, UnauthorizedError } from "@/lib/api";
 import { formatTierBadge, getEngineDisplay, hasActiveSession } from "@/lib/format";
@@ -113,13 +116,15 @@ function computeGpuMemUtilForPreview(
 
 function computeModelMetaKey(meta: ModelInspection | null): string {
   return meta
-    ? `${meta.model_id}|${meta.verified}|${meta.weights_gib ?? ""}|${meta.selected_gguf_quant ?? ""}|${meta.arch_known}`
+    ? `${meta.model_id}|${meta.subpath ?? ""}|${meta.verified}|${meta.format}|${meta.weights_gib ?? ""}|${meta.selected_gguf_quant ?? ""}|${meta.selected_safetensors_path ?? ""}|${meta.safetensors_variants?.length ?? 0}|${meta.arch_known}`
     : "";
 }
 
 function buildPreviewReqKey(params: {
   engine: EngineId;
   model: string;
+  modelSubpath: string;
+  ggufFile: string;
   ggufQuant: string;
   maxLen: number;
   kvDtypeForPreview: string;
@@ -164,8 +169,10 @@ export function ModelScalingTab({
   // Core engine & model state
   const [engine, setEngine] = useState<EngineId>(config.engine || "vllm");
   const [model, setModel] = useState(config.model);
+  const [modelSubpath, setModelSubpath] = useState(config.model_subpath || "");
   const [ggufFile, setGgufFile] = useState(config.gguf_file || "");
   const [ggufQuant, setGgufQuant] = useState(config.gguf_quant || "");
+  const [ggufFolderFilter, setGgufFolderFilter] = useState<string>("__all__");
   const [servedName, setServedName] = useState(config.served_model_name);
   const [maxLen, setMaxLen] = useState(config.max_model_len);
   const [autoConcurrency, setAutoConcurrency] = useState(config.auto_concurrency);
@@ -221,6 +228,7 @@ export function ModelScalingTab({
       JSON.stringify([
         config.engine || "vllm",
         config.model,
+        config.model_subpath || "",
         config.gguf_file || "",
         config.gguf_quant || "",
         config.served_model_name,
@@ -276,8 +284,10 @@ export function ModelScalingTab({
     setCommandValidating(false);
     setEngine(config.engine || "vllm");
     setModel(config.model);
+    setModelSubpath(config.model_subpath || "");
     setGgufFile(config.gguf_file || "");
     setGgufQuant(config.gguf_quant || "");
+    setGgufFolderFilter("__all__");
     setServedName(config.served_model_name);
     setMaxLen(config.max_model_len);
     setAutoConcurrency(config.auto_concurrency);
@@ -393,6 +403,10 @@ export function ModelScalingTab({
   extraPolystrataArgsRef.current = extraPolystrataArgs;
   const maxLenRef = useRef<number>(maxLen);
   maxLenRef.current = maxLen;
+  const modelSubpathRef = useRef<string>(modelSubpath);
+  modelSubpathRef.current = modelSubpath;
+  const ggufFileRef = useRef<string>(ggufFile);
+  ggufFileRef.current = ggufFile;
   const enableRamOffloadRef = useRef<boolean>(enableRamOffload);
   enableRamOffloadRef.current = enableRamOffload;
 
@@ -404,6 +418,8 @@ export function ModelScalingTab({
   const currentPreviewReqKey = buildPreviewReqKey({
     engine,
     model: model.trim(),
+    modelSubpath: modelSubpath.trim(),
+    ggufFile: ggufFile.trim(),
     ggufQuant,
     maxLen,
     kvDtypeForPreview,
@@ -426,6 +442,8 @@ export function ModelScalingTab({
     const reqKey = buildPreviewReqKey({
       engine,
       model: cleanModel,
+      modelSubpath: modelSubpath.trim(),
+      ggufFile: ggufFile.trim(),
       ggufQuant,
       maxLen,
       kvDtypeForPreview,
@@ -445,7 +463,9 @@ export function ModelScalingTab({
       const payload: Record<string, unknown> = {
         engine,
         model: cleanModel,
+        model_subpath: modelSubpath.trim(),
         max_model_len: maxLen,
+        gguf_file: engine === "llama_cpp" || engine === "polystrata" ? ggufFile.trim() || undefined : undefined,
         gguf_quant: engine === "llama_cpp" || engine === "polystrata" ? ggufQuant || undefined : undefined,
         kv_cache_dtype: kvDtypeForPreview,
         gpu_mem_util: gpuMemUtilForPreview,
@@ -478,6 +498,8 @@ export function ModelScalingTab({
   }, [
     engine,
     model,
+    modelSubpath,
+    ggufFile,
     ggufQuant,
     maxLen,
     kvDtypeForPreview,
@@ -561,23 +583,87 @@ export function ModelScalingTab({
     previewAllowsMidGpus;
   const visibleGpuSpecs = showMidGpuTiers ? ALL_GPU_SPECS : HIGH_VRAM_GPU_SPECS;
 
+  const metaStVariants: SafetensorsVariantOption[] = activeModelMeta?.safetensors_variants ?? [];
+  const metaHasGguf = Boolean(
+    activeModelMeta && ((activeModelMeta.has_gguf ?? false) || activeModelMeta.gguf_quants.length > 0)
+  );
+  const metaHasSafetensors = Boolean(
+    activeModelMeta &&
+      ((activeModelMeta.has_safetensors ?? false) ||
+        metaStVariants.length > 0 ||
+        activeModelMeta.format === "safetensors")
+  );
+  const metaIsHybrid = metaHasGguf && metaHasSafetensors;
+  const metaGgufFolders = useMemo(() => {
+    if (!activeModelMeta) return [];
+    if (activeModelMeta.gguf_folders && activeModelMeta.gguf_folders.length > 0) {
+      return activeModelMeta.gguf_folders;
+    }
+    const set = new Set(
+      activeModelMeta.gguf_quants.map((q) => {
+        const idx = q.primary_file.lastIndexOf("/");
+        return idx === -1 ? "" : q.primary_file.slice(0, idx);
+      })
+    );
+    return Array.from(set);
+  }, [activeModelMeta]);
+
+  const filteredGgufQuants = useMemo(() => {
+    if (!activeModelMeta) return [];
+    if (ggufFolderFilter === "__all__") return activeModelMeta.gguf_quants;
+    return activeModelMeta.gguf_quants.filter((q) => {
+      const idx = q.primary_file.lastIndexOf("/");
+      const folder = idx === -1 ? "" : q.primary_file.slice(0, idx);
+      return folder === ggufFolderFilter;
+    });
+  }, [activeModelMeta, ggufFolderFilter]);
+
   const selectedGgufOption: GgufQuantOption | null = useMemo(() => {
     if (!activeModelMeta || activeModelMeta.gguf_quants.length === 0) return null;
-    const byQuant = activeModelMeta.gguf_quants.find(
-      (q) =>
-        (ggufQuant && q.quant.toLowerCase() === ggufQuant.toLowerCase()) ||
-        (ggufFile && q.primary_file.toLowerCase() === ggufFile.toLowerCase())
-    );
-    return byQuant || activeModelMeta.gguf_quants[0];
+    if (ggufFile) {
+      const byFile = activeModelMeta.gguf_quants.find(
+        (q) => q.primary_file.toLowerCase() === ggufFile.toLowerCase()
+      );
+      if (byFile) return byFile;
+    }
+    if (ggufQuant) {
+      const byQuant = activeModelMeta.gguf_quants.find(
+        (q) => q.quant.toLowerCase() === ggufQuant.toLowerCase()
+      );
+      if (byQuant) return byQuant;
+    }
+    return activeModelMeta.gguf_quants[0];
   }, [activeModelMeta, ggufQuant, ggufFile]);
 
-  const displayedVerifiedWeightsGib =
-    selectedGgufOption?.size_gib ?? activeModelMeta?.weights_gib ?? null;
+  const selectedSafetensorsVariant: SafetensorsVariantOption | null = useMemo(() => {
+    if (metaStVariants.length === 0) return null;
+    const curSub = modelSubpath.trim().replace(/\/+$/, "").toLowerCase();
+    const bySub = metaStVariants.find((v) => v.path.toLowerCase() === curSub);
+    if (bySub) return bySub;
+    const sel = activeModelMeta?.selected_safetensors_path;
+    if (typeof sel === "string") {
+      const byDefault = metaStVariants.find((v) => v.path.toLowerCase() === sel.toLowerCase());
+      if (byDefault) return byDefault;
+    }
+    return metaStVariants[0];
+  }, [metaStVariants, modelSubpath, activeModelMeta?.selected_safetensors_path]);
 
-  async function handleVerifyModel(overrideRepo?: string) {
+  const isGgufSelected = engine === "llama_cpp" || engine === "polystrata";
+  const displayedVerifiedWeightsGib = isGgufSelected
+    ? selectedGgufOption?.size_gib ?? activeModelMeta?.weights_gib ?? null
+    : selectedSafetensorsVariant?.size_gib ?? activeModelMeta?.weights_gib ?? null;
+  const displayedPrecisionLabel = !isGgufSelected && selectedSafetensorsVariant?.precision_label
+    ? selectedSafetensorsVariant.precision_label
+    : activeModelMeta?.precision_label ?? null;
+  const displayedArchSummary = !isGgufSelected && selectedSafetensorsVariant?.arch_summary
+    ? selectedSafetensorsVariant.arch_summary
+    : activeModelMeta?.arch_summary ?? null;
+
+  async function handleVerifyModel(overrideRepo?: string, overrideSubpath?: string) {
     const targetRepo = (overrideRepo ?? model).trim();
+    const targetSubpath = (overrideSubpath !== undefined ? overrideSubpath : modelSubpath).trim();
     if (!targetRepo) {
-      setInspectError("Enter a HuggingFace repository in org/repo format first.");
+      setInspectError("Enter a HuggingFace repository in org/repo format or paste a huggingface.co URL first.");
       return;
     }
     const seq = ++verifySeqRef.current;
@@ -592,6 +678,8 @@ export function ModelScalingTab({
         method: "POST",
         body: JSON.stringify({
           model: targetRepo,
+          subpath: targetSubpath || undefined,
+          engine: engineRef.current,
           gguf_quant: overrideRepo ? undefined : ggufQuant || undefined,
           max_model_len: maxLenRef.current,
           enable_ram_offload: enableRamOffloadRef.current,
@@ -602,18 +690,27 @@ export function ModelScalingTab({
       if (controller.signal.aborted || seq !== verifySeqRef.current) return;
 
       const insp = res.inspection;
+      const canonicalModel = insp.model_id || targetRepo;
+      const canonicalSubpath = insp.subpath ?? "";
+      if (canonicalModel !== model) setModel(canonicalModel);
+      setModelSubpath(canonicalSubpath);
+      setGgufFolderFilter("__all__");
       setModelMeta(insp);
       setFormDirty(true);
 
       let nextEngine: EngineId = engineRef.current;
       let nextGgufQuant = overrideRepo ? "" : ggufQuant;
+      let nextGgufFile = overrideRepo ? "" : ggufFileRef.current;
+      let nextSubpath = canonicalSubpath;
 
       if (!insp.verified) {
         setInspectError(insp.error || "Unable to verify repository on HuggingFace Hub.");
         if (res.concurrency) {
           lastPreviewReqKeyRef.current = buildPreviewReqKey({
             engine: nextEngine,
-            model: targetRepo,
+            model: canonicalModel,
+            modelSubpath: nextSubpath,
+            ggufFile: nextGgufFile,
             ggufQuant: nextGgufQuant,
             maxLen: maxLenRef.current,
             kvDtypeForPreview: computeKvDtypeForPreview(
@@ -640,40 +737,68 @@ export function ModelScalingTab({
         return;
       }
 
-      if (insp.format === "gguf") {
+      const inspStVariants = insp.safetensors_variants ?? [];
+      const inspHasGguf = Boolean((insp.has_gguf ?? false) || insp.gguf_quants.length > 0);
+      const inspHasSt = Boolean(
+        (insp.has_safetensors ?? false) || inspStVariants.length > 0 || insp.format === "safetensors"
+      );
+      const curIsGguf = engineRef.current === "llama_cpp" || engineRef.current === "polystrata";
+      const pickGguf = inspHasGguf && (curIsGguf || !inspHasSt);
+      const pickSt = inspHasSt && (!pickGguf);
+
+      if (pickGguf) {
         const targetGgufEngine: EngineId =
           engineRef.current === "polystrata" ? "polystrata" : "llama_cpp";
         nextEngine = targetGgufEngine;
         setEngine(targetGgufEngine);
         const chosen =
+          (nextGgufFile
+            ? insp.gguf_quants.find((q) => q.primary_file.toLowerCase() === nextGgufFile.toLowerCase())
+            : undefined) ||
           insp.gguf_quants.find((q) => q.quant === insp.selected_gguf_quant) ||
           insp.gguf_quants[0] ||
           null;
         if (chosen) {
           nextGgufQuant = chosen.quant;
+          nextGgufFile = chosen.primary_file;
           setGgufQuant(chosen.quant);
           setGgufFile(chosen.primary_file);
         }
         setCommandDirty(false);
         setCommandStatus("idle");
         setCommandError(null);
-      } else if (insp.format === "safetensors") {
+      } else if (pickSt) {
         nextGgufQuant = "";
+        nextGgufFile = "";
         setGgufQuant("");
         setGgufFile("");
-        if (engineRef.current === "llama_cpp" || engineRef.current === "polystrata") {
+        if (curIsGguf) {
           nextEngine = "vllm";
           setEngine("vllm");
+        }
+        if (inspStVariants.length > 0) {
+          const chosenVar =
+            (canonicalSubpath
+              ? inspStVariants.find((v) => v.path.toLowerCase() === canonicalSubpath.toLowerCase())
+              : undefined) ||
+            inspStVariants.find((v) => v.path === (insp.selected_safetensors_path ?? "")) ||
+            inspStVariants[0];
+          if (chosenVar) {
+            nextSubpath = chosenVar.path;
+            setModelSubpath(chosenVar.path);
+          }
         }
         setCommandDirty(false);
         setCommandStatus("idle");
         setCommandError(null);
       }
 
-      if (res.concurrency) {
+      if (res.concurrency && nextEngine === engineRef.current && nextSubpath === canonicalSubpath) {
         lastPreviewReqKeyRef.current = buildPreviewReqKey({
           engine: nextEngine,
-          model: targetRepo,
+          model: canonicalModel,
+          modelSubpath: nextSubpath,
+          ggufFile: nextGgufFile,
           ggufQuant: nextGgufQuant,
           maxLen: maxLenRef.current,
           kvDtypeForPreview: computeKvDtypeForPreview(
@@ -700,12 +825,32 @@ export function ModelScalingTab({
           setManualSeqsText(String(res.concurrency.recommended_seqs));
         }
       }
-      onToast(
-        insp.format === "gguf"
-          ? `Verified GGUF repository (${insp.gguf_quants.length} quant${insp.gguf_quants.length === 1 ? "" : "s"} detected).`
-          : `Verified ${insp.precision_label || insp.format} repository on HuggingFace.`,
-        "success"
-      );
+      const scopePrefix = canonicalSubpath ? `path '${canonicalSubpath}'` : "repository";
+      if (!inspHasGguf && !inspHasSt) {
+        onToast(
+          insp.subpath_found === false
+            ? `Path '${canonicalSubpath}' was not found in ${canonicalModel}.`
+            : `No .gguf or .safetensors weights found in ${scopePrefix}.`,
+          "warning"
+        );
+      } else if (inspHasGguf && inspHasSt) {
+        onToast(
+          `Verified ${scopePrefix}: ${insp.gguf_quants.length} GGUF quant(s) and ${inspStVariants.length} safetensors folder(s).`,
+          "success"
+        );
+      } else if (inspHasGguf) {
+        onToast(
+          `Verified ${scopePrefix}: ${insp.gguf_quants.length} GGUF quant${insp.gguf_quants.length === 1 ? "" : "s"} detected.`,
+          "success"
+        );
+      } else {
+        onToast(
+          inspStVariants.length > 1
+            ? `Verified ${scopePrefix}: ${inspStVariants.length} safetensors folders detected.`
+            : `Verified ${insp.precision_label || "safetensors"} in ${scopePrefix}.`,
+          "success"
+        );
+      }
     } catch (err) {
       if (controller.signal.aborted || seq !== verifySeqRef.current) return;
       if (err instanceof UnauthorizedError) return;
@@ -732,11 +877,30 @@ export function ModelScalingTab({
     setCommandError(null);
   }
 
+  function handleSelectSafetensorsVariant(variant: SafetensorsVariantOption) {
+    setFormDirty(true);
+    if (engineRef.current === "llama_cpp" || engineRef.current === "polystrata") {
+      setEngine("vllm");
+      setGpuChain((prev) => {
+        const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
+        return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
+      });
+    }
+    setModelSubpath(variant.path);
+    setGgufQuant("");
+    setGgufFile("");
+    setCommandDirty(false);
+    setCommandStatus("idle");
+    setCommandError(null);
+  }
+
   function handleUseDefaultModel() {
     setFormDirty(true);
     setModel(DEFAULT_MODEL_ID);
+    setModelSubpath("");
     setGgufFile("");
     setGgufQuant("");
+    setGgufFolderFilter("__all__");
     setInspectError(null);
     setCommandDirty(false);
     setCommandStatus("idle");
@@ -770,7 +934,24 @@ export function ModelScalingTab({
     setCommandDirty(false);
     setCommandStatus("idle");
     setCommandError(null);
-    if (nextEngine !== "llama_cpp" && nextEngine !== "polystrata") {
+    const meta = activeModelMetaRef.current;
+    if (nextEngine === "llama_cpp" || nextEngine === "polystrata") {
+      if (meta && meta.gguf_quants.length > 0 && !ggufFileRef.current) {
+        const chosen =
+          meta.gguf_quants.find((q) => q.quant === meta.selected_gguf_quant) || meta.gguf_quants[0];
+        if (chosen) {
+          setGgufQuant(chosen.quant);
+          setGgufFile(chosen.primary_file);
+        }
+      }
+    } else {
+      const variants = meta?.safetensors_variants ?? [];
+      if (variants.length > 0) {
+        const cur = modelSubpathRef.current.trim().replace(/\/+$/, "").toLowerCase();
+        if (!variants.some((v) => v.path.toLowerCase() === cur)) {
+          setModelSubpath(variants[0].path);
+        }
+      }
       setGpuChain((prev) => {
         const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
         return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
@@ -995,6 +1176,7 @@ export function ModelScalingTab({
       const payload: Record<string, unknown> = {
         engine: finalEngine,
         model: finalModel,
+        model_subpath: modelSubpath.trim().replace(/\/+$/, ""),
         gguf_file: finalGgufFile,
         gguf_quant: finalGgufQuant,
         served_model_name: finalServedName,
@@ -1063,14 +1245,18 @@ export function ModelScalingTab({
   const modelFormatMismatch: "need_gguf" | "need_safetensors" | null = useMemo(() => {
     const clean = model.trim();
     if (!clean) return null;
+    if (activeModelMeta?.verified) {
+      if (!metaHasGguf && !metaHasSafetensors) return null;
+      return isGgufEngine ? (metaHasGguf ? null : "need_gguf") : metaHasSafetensors ? null : "need_safetensors";
+    }
+    const hint = `${clean}/${modelSubpath.trim()}`;
     if (isGgufEngine) {
-      if (activeModelMeta?.format === "safetensors") return "need_gguf";
-      if (!activeModelMeta && !/gguf/i.test(clean)) return "need_gguf";
-    } else {
-      if (activeModelMeta?.format === "gguf" || /gguf/i.test(clean)) return "need_safetensors";
+      if (!/gguf/i.test(hint)) return "need_gguf";
+    } else if (/gguf/i.test(clean) && !modelSubpath.trim()) {
+      return "need_safetensors";
     }
     return null;
-  }, [isGgufEngine, model, activeModelMeta]);
+  }, [isGgufEngine, model, modelSubpath, activeModelMeta, metaHasGguf, metaHasSafetensors]);
 
   return (
     <div className="flex flex-col gap-6 pb-4">
@@ -1234,10 +1420,16 @@ export function ModelScalingTab({
                     setInspectError(null);
                     setCommandDirty(false);
                   }}
-                  placeholder={isGgufEngine ? "org/model-gguf" : DEFAULT_MODEL_ID}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !inspecting && model.trim()) {
+                      e.preventDefault();
+                      void handleVerifyModel();
+                    }
+                  }}
+                  placeholder={isGgufEngine ? "org/model-gguf or huggingface.co/.../tree/main/GGUF" : DEFAULT_MODEL_ID}
                 />
                 <ActionTooltip
-                  content="Inspect this HuggingFace repo to verify weights, precision, GGUF quants, and KV cache architecture"
+                  content="Inspect this HuggingFace repo (or custom subfolder recursively) to verify safetensors folders, GGUF quants, precision, and KV cache architecture"
                   wrap
                 >
                   <Button
@@ -1255,6 +1447,51 @@ export function ModelScalingTab({
                     Verify Model
                   </Button>
                 </ActionTooltip>
+              </div>
+              <div className="pt-1 flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                <Label
+                  htmlFor="custom-hf-subpath"
+                  className="flex items-center gap-1.5 text-[11px] font-normal text-muted-foreground shrink-0"
+                >
+                  <FolderOpen className="h-3 w-3" />
+                  Subfolder / path (optional)
+                </Label>
+                <div className="relative flex-1">
+                  <Input
+                    id="custom-hf-subpath"
+                    className="h-8 font-mono text-xs pr-7"
+                    value={modelSubpath}
+                    onChange={(e) => {
+                      setFormDirty(true);
+                      setModelSubpath(e.target.value);
+                      setInspectError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !inspecting && model.trim()) {
+                        e.preventDefault();
+                        void handleVerifyModel(undefined, e.currentTarget.value);
+                      }
+                    }}
+                    placeholder="e.g. GGUF, fp8, bf16, recompute-20261205/gguf"
+                  />
+                  {modelSubpath ? (
+                    <button
+                      type="button"
+                      aria-label="Clear subfolder path"
+                      onClick={() => {
+                        setFormDirty(true);
+                        setModelSubpath("");
+                        setInspectError(null);
+                        if (activeModelMeta?.subpath) {
+                          void handleVerifyModel(undefined, "");
+                        }
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
           </div>
@@ -1306,27 +1543,45 @@ export function ModelScalingTab({
             <div className="rounded-xl border border-border bg-muted/25 p-4 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="success">
+                  <Badge variant={metaHasGguf || metaHasSafetensors ? "success" : "warning"}>
                     <ShieldCheck className="h-3 w-3" />
-                    Verified
+                    {activeModelMeta.subpath_found === false
+                      ? "Path Not Found"
+                      : metaHasGguf || metaHasSafetensors
+                      ? "Verified"
+                      : "No Weights"}
                   </Badge>
-                  <Badge variant="default" className="uppercase">
-                    {activeModelMeta.format === "gguf"
-                      ? "GGUF"
-                      : activeModelMeta.format === "safetensors"
-                      ? "Safetensors"
-                      : "Unknown Format"}
-                  </Badge>
-                  {selectedGgufOption ? (
+                  {metaHasGguf ? (
+                    <Badge variant="default" className="uppercase">
+                      GGUF ({activeModelMeta.gguf_quants.length})
+                    </Badge>
+                  ) : null}
+                  {metaHasSafetensors ? (
+                    <Badge variant="default" className="uppercase">
+                      Safetensors{metaStVariants.length > 0 ? ` (${metaStVariants.length})` : ""}
+                    </Badge>
+                  ) : null}
+                  {!metaHasGguf && !metaHasSafetensors ? (
+                    <Badge variant="outline" className="uppercase">
+                      Unknown Format
+                    </Badge>
+                  ) : null}
+                  {activeModelMeta.subpath ? (
+                    <Badge variant="outline" className="font-mono">
+                      <FolderOpen className="h-3 w-3" />
+                      {activeModelMeta.subpath}
+                    </Badge>
+                  ) : null}
+                  {isGgufEngine && selectedGgufOption ? (
                     <Badge variant="outline" className="font-mono">
                       {selectedGgufOption.quant}
                       {selectedGgufOption.bits_per_weight != null
                         ? ` (~${selectedGgufOption.bits_per_weight}-bit)`
                         : ""}
                     </Badge>
-                  ) : activeModelMeta.precision_label ? (
+                  ) : displayedPrecisionLabel ? (
                     <Badge variant="outline" className="font-mono">
-                      {activeModelMeta.precision_label}
+                      {displayedPrecisionLabel}
                     </Badge>
                   ) : null}
                   {displayedVerifiedWeightsGib != null ? (
@@ -1348,9 +1603,32 @@ export function ModelScalingTab({
                 ) : null}
               </div>
 
-              {activeModelMeta.arch_summary ? (
+              {displayedArchSummary ? (
                 <div className="text-xs text-muted-foreground">
-                  Architecture: <span className="font-mono text-foreground">{activeModelMeta.arch_summary}</span>
+                  Architecture: <span className="font-mono text-foreground">{displayedArchSummary}</span>
+                </div>
+              ) : null}
+
+              {metaIsHybrid ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/60 px-3 py-2 text-[11px] text-muted-foreground">
+                  <span>
+                    Hybrid repository contains both{" "}
+                    <strong className="text-foreground">{activeModelMeta.gguf_quants.length} GGUF quant(s)</strong> and{" "}
+                    <strong className="text-foreground">{metaStVariants.length} Safetensors folder(s)</strong>.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isGgufEngine && metaStVariants.length > 0) {
+                        handleSelectSafetensorsVariant(selectedSafetensorsVariant ?? metaStVariants[0]);
+                      } else if (!isGgufEngine && activeModelMeta.gguf_quants.length > 0) {
+                        handleSelectGgufQuant(selectedGgufOption ?? activeModelMeta.gguf_quants[0]);
+                      }
+                    }}
+                    className="font-medium text-foreground underline underline-offset-4 hover:opacity-80 cursor-pointer"
+                  >
+                    {isGgufEngine ? "Switch to Safetensors folders" : "Switch to GGUF quants"}
+                  </button>
                 </div>
               ) : null}
 
@@ -1368,7 +1646,65 @@ export function ModelScalingTab({
                 </div>
               ) : null}
 
-              {activeModelMeta.format === "gguf" && activeModelMeta.gguf_quants.length > 0 ? (
+              {!isGgufEngine && metaStVariants.length > 0 ? (
+                <div className="pt-2 border-t border-border/70 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <FolderOpen className="h-3.5 w-3.5 text-emerald-500" />
+                      {metaStVariants.length > 1
+                        ? `Select Safetensors Variant Folder (${metaStVariants.length} found)`
+                        : "Detected Safetensors Folder"}
+                    </div>
+                    <span className="font-mono text-[11px] text-muted-foreground truncate max-w-xs">
+                      {selectedSafetensorsVariant?.path ? `/${selectedSafetensorsVariant.path}` : "/ (repo root)"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {metaStVariants.map((v) => {
+                      const active = selectedSafetensorsVariant?.path === v.path;
+                      return (
+                        <button
+                          key={v.path || "__root__"}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => handleSelectSafetensorsVariant(v)}
+                          className={cn(
+                            "text-left rounded-lg border px-3 py-2.5 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            active
+                              ? "border-success-border bg-success-soft ring-1 ring-success-border"
+                              : "border-border bg-card hover:bg-muted/45"
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-xs font-semibold text-foreground truncate" title={v.label}>
+                              {v.label}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {v.shard_count > 1 ? (
+                                <Badge variant="outline" className="text-[10px] px-1.5 py-0">
+                                  {v.shard_count} shards
+                                </Badge>
+                              ) : null}
+                              {active ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : null}
+                            </div>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[11px] text-muted-foreground font-mono">
+                            <span>{v.size_gib != null ? `${v.size_gib} GiB` : "Size unknown"}</span>
+                            <span className="truncate ml-2">{v.precision_label || "Safetensors"}</span>
+                          </div>
+                          {!v.has_config ? (
+                            <div className="mt-1 text-[10px] text-amber-600 dark:text-amber-400">
+                              Missing config.json
+                            </div>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {isGgufEngine && activeModelMeta.gguf_quants.length > 0 ? (
                 <div className="pt-2 border-t border-border/70 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
@@ -1384,8 +1720,40 @@ export function ModelScalingTab({
                     ) : null}
                   </div>
 
+                  {metaGgufFolders.length > 1 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setGgufFolderFilter("__all__")}
+                        className={cn(
+                          "rounded-md border px-2 py-0.5 font-mono text-[10px] cursor-pointer transition-colors",
+                          ggufFolderFilter === "__all__"
+                            ? "border-success-border bg-success-soft text-foreground"
+                            : "border-border bg-card text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        All ({activeModelMeta.gguf_quants.length})
+                      </button>
+                      {metaGgufFolders.map((folder) => (
+                        <button
+                          key={folder || "__root__"}
+                          type="button"
+                          onClick={() => setGgufFolderFilter(folder)}
+                          className={cn(
+                            "rounded-md border px-2 py-0.5 font-mono text-[10px] cursor-pointer transition-colors",
+                            ggufFolderFilter === folder
+                              ? "border-success-border bg-success-soft text-foreground"
+                              : "border-border bg-card text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          {folder || "root"}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {activeModelMeta.gguf_quants.map((q) => {
+                    {filteredGgufQuants.map((q) => {
                       const active =
                         (ggufFile && q.primary_file === ggufFile) ||
                         (!ggufFile && ggufQuant === q.quant);
@@ -1427,15 +1795,17 @@ export function ModelScalingTab({
                 </div>
               ) : null}
             </div>
-          ) : isGgufEngine && (ggufFile || ggufQuant) ? (
+          ) : (isGgufEngine && (ggufFile || ggufQuant)) || (!isGgufEngine && modelSubpath.trim()) ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <Badge variant="outline" className="font-mono">
-                  {ggufQuant || "GGUF"}
+                  {isGgufEngine ? ggufQuant || "GGUF" : "Safetensors"}
                 </Badge>
-                <span className="font-mono text-muted-foreground truncate">{ggufFile}</span>
+                <span className="font-mono text-muted-foreground truncate">
+                  {isGgufEngine ? ggufFile : `/${modelSubpath.trim()}`}
+                </span>
               </div>
-              <span className="text-[11px] text-muted-foreground">Use Verify Model above to inspect other quants</span>
+              <span className="text-[11px] text-muted-foreground">Use Verify Model above to inspect other variants</span>
             </div>
           ) : null}
         </CardContent>

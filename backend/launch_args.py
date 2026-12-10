@@ -26,6 +26,8 @@ MAX_RAW_COMMAND_LEN = 4096
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 SERVED_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 GGUF_FILE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]{0,255}\.gguf$", re.IGNORECASE)
+MODEL_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]{0,239}$")
+_HF_URL_PREFIX = "https://huggingface.co/"
 STRICT_INT_RE = re.compile(r"^-?[0-9]+$")
 STRICT_FLOAT_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
 
@@ -819,6 +821,62 @@ def validate_gguf_file(filename: str) -> str:
     if any(p in ("", ".", "..") for p in parts) or parts[-1].lower() == ".gguf":
         raise ValueError("gguf_file contains an invalid path segment.")
     return cleaned
+
+
+def validate_model_subpath(subpath: str) -> str:
+    """Validate an optional safe relative subfolder or file path inside a HuggingFace repo."""
+    assert_safe_raw_string(subpath, field_name="model_subpath")
+    cleaned = subpath.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if (
+        not MODEL_SUBPATH_RE.match(cleaned)
+        or cleaned.startswith("/")
+        or cleaned.startswith("-")
+        or ".." in cleaned
+        or "//" in cleaned
+    ):
+        raise ValueError(
+            "model_subpath must be a safe relative path (no leading '/', '-', '..', or spaces)."
+        )
+    parts = cleaned.split("/")
+    if any(p in ("", ".", "..") or p.startswith("-") for p in parts):
+        raise ValueError("model_subpath contains an invalid path segment.")
+    return cleaned
+
+
+def parse_hf_model_input(raw_input: str, explicit_subpath: str | None = None) -> tuple[str, str]:
+    """Parse ``org/repo`` or a ``https://huggingface.co/org/repo(/tree|blob/main/<path>)`` URL.
+
+    Explicit ``explicit_subpath``, when non-empty, overrides any subpath parsed from ``raw_input``.
+    """
+    assert_safe_raw_string(raw_input, field_name="model")
+    cleaned = raw_input.strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if cleaned.startswith(_HF_URL_PREFIX):
+        cleaned = cleaned[len(_HF_URL_PREFIX):].strip("/")
+    elif "://" in cleaned:
+        raise ValueError("Only https://huggingface.co/ repository URLs or org/repo identifiers are supported.")
+
+    parts = [p for p in cleaned.split("/") if p]
+    derived_subpath = ""
+    if len(parts) == 2:
+        repo_candidate = f"{parts[0]}/{parts[1]}"
+    elif len(parts) >= 4 and parts[2] in ("tree", "blob", "resolve"):
+        if parts[3] != "main":
+            raise ValueError("Only the default 'main' branch is supported for HuggingFace paths.")
+        repo_candidate = f"{parts[0]}/{parts[1]}"
+        derived_subpath = "/".join(parts[4:])
+    elif len(parts) > 2:
+        raise ValueError(
+            "Enter org/repo (with optional path in the Subfolder field) or a https://huggingface.co/org/repo/tree/main/<path> URL."
+        )
+    else:
+        repo_candidate = cleaned
+
+    clean_model = validate_model_id(repo_candidate)
+    raw_sub = explicit_subpath.strip() if (explicit_subpath is not None and explicit_subpath.strip()) else derived_subpath
+    clean_sub = validate_model_subpath(raw_sub) if raw_sub else ""
+    return clean_model, clean_sub
 
 
 def _parse_typed_value(spec: FlagSpec, raw_val: str, used_flag: str) -> tuple[Any, str]:

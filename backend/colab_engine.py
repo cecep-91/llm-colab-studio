@@ -82,6 +82,7 @@ from backend.launch_args import (
     validate_extra_args,
     validate_gguf_file,
     validate_model_id,
+    validate_model_subpath,
     validate_served_model_name,
 )
 from backend.remote_scripts import (
@@ -227,6 +228,7 @@ class ColabEngineController:
             "strict_hardware": True,
             "engine": "vllm",
             "model": DEFAULT_MODEL,
+            "model_subpath": "",
             "gguf_file": "",
             "gguf_quant": "",
             "served_model_name": DEFAULT_SERVED_NAME,
@@ -357,7 +359,7 @@ class ColabEngineController:
                 f"Saved runtime config failed full validation ({exc}); applying valid fields individually and disabling autostart.",
                 "warn",
             )
-            priority_keys = ("engine", "model", "model_meta", "enable_ram_offload", "gguf_file", "gguf_quant")
+            priority_keys = ("engine", "model", "model_subpath", "model_meta", "enable_ram_offload", "gguf_file", "gguf_quant")
             ordered_keys = [k for k in priority_keys if k in saved] + [
                 k for k in saved.keys() if k not in priority_keys and k != "launch_command"
             ]
@@ -602,6 +604,7 @@ class ColabEngineController:
             self._remote_version,
             eng,
             str(cfg.get("model") or ""),
+            str(cfg.get("model_subpath") or ""),
             str(cfg.get("gguf_file") or ""),
             str(cfg.get("gguf_quant") or ""),
             int(cfg.get("max_model_len") or 0),
@@ -705,7 +708,8 @@ class ColabEngineController:
             gpu_mem_util=gpu_mem_util,
             engine=str(cfg.get("engine") or "vllm"),
             model_meta=cfg.get("model_meta"),
-            gguf_quant=cfg.get("gguf_quant") or cfg.get("gguf_file") or None,
+            gguf_quant=cfg.get("gguf_file") or cfg.get("gguf_quant") or None,
+            model_subpath=str(cfg.get("model_subpath") or "") or None,
             kv_cache_dtype=kv_cache_dtype,
             detected_ram_gib=ram_gib,
             enable_ram_offload=bool(cfg.get("enable_ram_offload", False)),
@@ -774,10 +778,16 @@ class ColabEngineController:
                         and str(existing_meta.get("model_id") or "").strip().lower() != model.lower()
                     ):
                         cfg["model_meta"] = None
+                if "model_subpath" not in patch:
+                    cfg["model_subpath"] = ""
                 if "gguf_file" not in patch:
                     cfg["gguf_file"] = ""
                 if "gguf_quant" not in patch:
                     cfg["gguf_quant"] = ""
+
+        if "model_subpath" in patch:
+            raw_sub = "" if patch["model_subpath"] is None else str(patch["model_subpath"]).strip()
+            cfg["model_subpath"] = validate_model_subpath(raw_sub) if raw_sub else ""
 
         if "gguf_file" in patch:
             raw_gguf = "" if patch["gguf_file"] is None else str(patch["gguf_file"]).strip()
@@ -902,6 +912,8 @@ class ColabEngineController:
                     cfg["gguf_file"] = ""
                     cfg["gguf_quant"] = ""
             elif model_changed:
+                if "model_subpath" not in patch:
+                    cfg["model_subpath"] = ""
                 if "gguf_file" not in patch:
                     cfg["gguf_file"] = ""
                 if "gguf_quant" not in patch:
@@ -2983,6 +2995,7 @@ class ColabEngineController:
         allocate_pty: bool,
         remote_command: str | None = None,
         extra_env: dict[str, str] | None = None,
+        require_tunnel: bool = False,
     ) -> tuple[list[str], dict[str, str], str]:
         """Build a hardened OpenSSH argv targeting only the active Colab runtime.
 
@@ -3022,6 +3035,8 @@ class ColabEngineController:
                 "-o", "LogLevel=ERROR",
                 "root@colab-runtime",
             ]
+        elif require_tunnel:
+            raise RuntimeError("Waiting for SSH tunnel before streaming live logs; using snapshot polling.")
         else:
             key_path = self._ensure_tunnel_key()
             kh_path, host_key_pinned = self._fetch_and_pin_ssh_host_key(sess)
@@ -3062,7 +3077,7 @@ class ColabEngineController:
         remote_cmd = self._DEV_LOG_STREAM_COMMANDS.get(source)
         if remote_cmd is None:
             raise ValueError("Unsupported log source; expected 'bootstrap' or 'engine'.")
-        return self._build_colab_ssh_command(allocate_pty=False, remote_command=remote_cmd)
+        return self._build_colab_ssh_command(allocate_pty=False, remote_command=remote_cmd, require_tunnel=True)
 
     def get_dev_snapshot(self) -> dict[str, Any]:
         """Return scrubbed developer diagnostics, full log tails, processes, and Colab CLI traces."""
@@ -3085,6 +3100,7 @@ class ColabEngineController:
             "phase": phase,
             "engine": normalize_engine(str(cfg.get("engine") or "vllm")),
             "model": str(cfg.get("model") or ""),
+            "model_subpath": str(cfg.get("model_subpath") or ""),
             "gguf_file": str(cfg.get("gguf_file") or ""),
             "served_model_name": str(cfg.get("served_model_name") or ""),
             "session_name": sess_name,
