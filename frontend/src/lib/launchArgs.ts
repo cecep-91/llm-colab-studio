@@ -32,6 +32,12 @@ export const ENGINE_OPTIONS: Array<{
     subtitle: "Quantized GGUF weights with flexible GPU/RAM offload",
     badge: "GGUF",
   },
+  {
+    id: "polystrata",
+    title: "PolyStrata",
+    subtitle: "Tiered GPU/RAM GGUF serving via strata-poly",
+    badge: "GGUF · Strata",
+  },
 ];
 
 export const DEFAULT_MODEL_ID = "Qwen/Qwen4-35B-A3B-FP8";
@@ -56,6 +62,7 @@ export const DEFAULT_EXTRA_SGLANG_ARGS =
   "--mem-fraction-static 0.88 --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4";
 export const DEFAULT_EXTRA_LLAMA_ARGS =
   "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999";
+export const DEFAULT_EXTRA_POLYSTRATA_ARGS = "";
 
 const BOOL_FLAGS_BY_ENGINE: Record<EngineId, Set<string>> = {
   vllm: new Set([
@@ -79,6 +86,16 @@ const BOOL_FLAGS_BY_ENGINE: Record<EngineId, Set<string>> = {
     "--no-ple-offload-embedding",
   ]),
   llama_cpp: new Set(["--jinja", "--cont-batching", "-cb", "--mlock", "--no-mmap", "--cpu-moe"]),
+  polystrata: new Set([
+    "--basinkv",
+    "--kv-whole",
+    "--no-draft",
+    "--no-graphs",
+    "--no-gpu-experts",
+    "--cold-lut",
+    "--lock-experts",
+    "--ple-direct",
+  ]),
 };
 
 const LLAMA_FLAG_ALIASES: Record<string, string> = {
@@ -223,6 +240,10 @@ export function buildGeneratedCommand({
 
   if (engine === "sglang") {
     return `python3 -m sglang.launch_server --model-path ${cleanModel} --served-model-name ${cleanAlias} --context-length ${maxLen} --max-running-requests ${seqs}${suffix}`;
+  }
+  if (engine === "polystrata") {
+    const filePart = ggufFile.trim() ? ` --hf-file ${ggufFile.trim()}` : "";
+    return `polystrata-server --hf-repo ${cleanModel}${filePart} --alias ${cleanAlias} --max-context ${maxLen} --parallel ${seqs}${suffix}`;
   }
   if (engine === "llama_cpp") {
     const filePart = ggufFile.trim() ? ` --hf-file ${ggufFile.trim()}` : "";

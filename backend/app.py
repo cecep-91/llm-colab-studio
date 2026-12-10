@@ -799,6 +799,8 @@ async def api_concurrency_preview(
                 gpu_mem_util = float(extra_vals["--mem-fraction-static"])
             if engine_name in ("vllm", "sglang") and "--kv-cache-dtype" in extra_vals:
                 kv_cache_dtype = str(extra_vals["--kv-cache-dtype"])
+            elif engine_name == "polystrata" and "--kv" in extra_vals:
+                kv_cache_dtype = str(extra_vals["--kv"])
             elif engine_name == "llama_cpp":
                 ctk = extra_vals.get("--cache-type-k")
                 ctv = extra_vals.get("--cache-type-v")
@@ -1065,7 +1067,12 @@ async def api_chat_test(
     ctrl = get_controller()
     target_info = _get_chat_proxy_target(ctrl)
     active_engine = str(target_info.get("engine") or "vllm")
-    engine_label = {"vllm": "vLLM", "sglang": "SGLang", "llama_cpp": "llama.cpp"}.get(active_engine, active_engine)
+    engine_label = {
+        "vllm": "vLLM",
+        "sglang": "SGLang",
+        "llama_cpp": "llama.cpp",
+        "polystrata": "PolyStrata",
+    }.get(active_engine, active_engine)
     served_model = str(target_info.get("served_model_name") or "qwen3.8-27b")
     vllm_api_key = str(target_info.get("api_key") or "")
 

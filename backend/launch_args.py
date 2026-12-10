@@ -4,6 +4,7 @@ Supports three engines:
 - ``vllm`` (``vllm serve <org/repo> ...``)
 - ``sglang`` (``python3 -m sglang.launch_server --model-path <org/repo> ...``)
 - ``llama_cpp`` (``llama-server --hf-repo <org/repo> ...``)
+- ``polystrata`` (``polystrata-server --hf-repo <org/repo> ...``)
 
 Raw inputs are rejected BEFORE parsing if they contain any shell metacharacter,
 quote, escape character, newline, tab, null byte, or control/non-ASCII character.
@@ -19,7 +20,7 @@ import math
 import re
 from typing import Any
 
-VALID_ENGINES: tuple[str, ...] = ("vllm", "sglang", "llama_cpp")
+VALID_ENGINES: tuple[str, ...] = ("vllm", "sglang", "llama_cpp", "polystrata")
 MAX_RAW_COMMAND_LEN = 4096
 
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -556,6 +557,125 @@ LLAMA_CPP_FLAG_SPECS: tuple[FlagSpec, ...] = (
     ),
 )
 
+POLYSTRATA_FLAG_SPECS: tuple[FlagSpec, ...] = (
+    FlagSpec(
+        "--hf-repo",
+        "model",
+        managed=True,
+        description="HuggingFace GGUF repository in org/repo format.",
+    ),
+    FlagSpec(
+        "--hf-file",
+        "gguf_file",
+        managed=True,
+        description="Specific .gguf file (or first shard) inside the HuggingFace repo.",
+    ),
+    FlagSpec(
+        "--alias",
+        "served_name",
+        managed=True,
+        description="OpenAI-compatible served model alias (2-64 safe chars).",
+    ),
+    FlagSpec(
+        "--max-context",
+        "int",
+        aliases=("--ctx-size",),
+        min_value=2048,
+        max_value=1048576,
+        managed=True,
+        description="Context window length in tokens (2048 to 1048576).",
+    ),
+    FlagSpec(
+        "--parallel",
+        "int",
+        min_value=1,
+        max_value=16,
+        managed=True,
+        description="Number of concurrent decoding batch slots (1 to 16).",
+    ),
+    FlagSpec(
+        "--kv",
+        "enum",
+        choices=("fp16", "q8_0", "q4_0", "nvfp4", "int8", "int8k", "fp8"),
+        description="KV cache storage format (architecture-dependent; omit for model default).",
+    ),
+    FlagSpec(
+        "--basinkv",
+        "bool",
+        description="Enable BasinKV sparse KV cache offload to host RAM.",
+    ),
+    FlagSpec(
+        "--kv-resident",
+        "int",
+        min_value=0,
+        max_value=1048576,
+        description="Keep only N attention KV cells resident in GPU VRAM (0 = all resident).",
+    ),
+    FlagSpec(
+        "--kv-whole",
+        "bool",
+        description="Allocate the entire KV cache up front in VRAM.",
+    ),
+    FlagSpec(
+        "--ram-experts-mib",
+        "int",
+        min_value=-1,
+        max_value=262144,
+        description="Host RAM budget in MiB for cold MoE experts outside VRAM (-1 = hold all in RAM).",
+    ),
+    FlagSpec(
+        "--vram-reserve-mib",
+        "int",
+        min_value=0,
+        max_value=32768,
+        description="VRAM headroom reserve in MiB kept free on GPU (0 to 32768).",
+    ),
+    FlagSpec(
+        "--threads",
+        "int",
+        min_value=1,
+        max_value=64,
+        description="CPU worker threads for experts executing outside VRAM (1 to 64).",
+    ),
+    FlagSpec(
+        "--tail-skip",
+        "int",
+        min_value=0,
+        max_value=16,
+        description="Skip low-weight tail cold experts outside VRAM (0 to 16).",
+    ),
+    FlagSpec(
+        "--no-draft",
+        "bool",
+        description="Disable embedded MTP speculative draft guessing.",
+    ),
+    FlagSpec(
+        "--no-graphs",
+        "bool",
+        description="Disable CUDA graph capture in strata-poly.",
+    ),
+    FlagSpec(
+        "--no-gpu-experts",
+        "bool",
+        description="Keep routed MoE experts in host RAM / SSD instead of caching hot experts in VRAM.",
+    ),
+    FlagSpec(
+        "--cold-lut",
+        "bool",
+        description="Enable T-MAC LUT repacking for cold CPU experts to reduce RAM footprint.",
+    ),
+    FlagSpec(
+        "--lock-experts",
+        "bool",
+        description="Lock cold MoE experts in host RAM (mlock).",
+    ),
+    FlagSpec(
+        "--ple-direct",
+        "bool",
+        description="Stream Qwen4 PLE n-gram embedding table directly instead of pinning in RAM.",
+    ),
+)
+
 _CONFLICTING_FLAG_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     "vllm": (
         ("--enable-chunked-prefill", "--no-enable-chunked-prefill"),
@@ -565,6 +685,9 @@ _CONFLICTING_FLAG_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
         ("--ple-offload-embedding", "--no-ple-offload-embedding"),
     ),
     "llama_cpp": (),
+    "polystrata": (
+        ("--kv-whole", "--kv-resident"),
+    ),
 }
 
 
@@ -581,6 +704,7 @@ _SPECS_BY_ENGINE: dict[str, tuple[FlagSpec, ...]] = {
     "vllm": VLLM_FLAG_SPECS,
     "sglang": SGLANG_FLAG_SPECS,
     "llama_cpp": LLAMA_CPP_FLAG_SPECS,
+    "polystrata": POLYSTRATA_FLAG_SPECS,
 }
 _LOOKUP_BY_ENGINE: dict[str, dict[str, FlagSpec]] = {
     eng: _build_flag_lookup(specs) for eng, specs in _SPECS_BY_ENGINE.items()
@@ -595,9 +719,9 @@ _ALL_MANAGED_FLAGS: frozenset[str] = frozenset(
 
 
 def normalize_engine(engine: str) -> str:
-    """Validate and normalize engine identifier to 'vllm', 'sglang', or 'llama_cpp'."""
+    """Validate and normalize engine identifier to 'vllm', 'sglang', 'llama_cpp', or 'polystrata'."""
     if not isinstance(engine, str):
-        raise ValueError("engine must be a string ('vllm', 'sglang', or 'llama_cpp').")
+        raise ValueError("engine must be a string ('vllm', 'sglang', 'llama_cpp', or 'polystrata').")
     norm = engine.strip().lower()
     if norm not in VALID_ENGINES:
         raise ValueError(f"Unsupported engine {engine!r}. Must be one of: {', '.join(VALID_ENGINES)}.")
@@ -777,6 +901,7 @@ def _parse_flag_tokens(
                     "vllm": "vllm serve <org/repo>",
                     "sglang": "--model-path <org/repo>",
                     "llama_cpp": "--hf-repo <org/repo> and --hf-file <file.gguf>",
+                    "polystrata": "--hf-repo <org/repo> and --hf-file <file.gguf>",
                 }[engine]
                 raise ValueError(f"Protected flag '{flag_name}' is not allowed; specify a HuggingFace repo via {hint}.")
             raise ValueError(
@@ -941,7 +1066,7 @@ def build_canonical_launch_argv(
     if not (2048 <= max_model_len <= 1048576):
         raise ValueError("max_model_len must be between 2048 and 1048576.")
 
-    max_seqs_hi = 32 if eng == "llama_cpp" else 64
+    max_seqs_hi = 16 if eng == "polystrata" else (32 if eng == "llama_cpp" else 64)
     if not isinstance(max_num_seqs, int) or isinstance(max_num_seqs, bool):
         raise ValueError("max_num_seqs must be an integer.")
     if not (1 <= max_num_seqs <= max_seqs_hi):
@@ -981,6 +1106,31 @@ def build_canonical_launch_argv(
             "--max-running-requests",
             str(max_num_seqs),
         ]
+        if include_runtime_bind:
+            _validate_runtime_bind(host, port)
+            argv.extend(["--host", host, "--port", str(port)])
+        argv.extend(extra_tokens)
+        return argv
+
+    if eng == "polystrata":
+        argv = ["polystrata-server"]
+        if include_runtime_bind and local_model_path:
+            clean_local = _validate_local_model_path(local_model_path)
+            argv.extend(["--model", clean_local])
+        else:
+            argv.extend(["--hf-repo", clean_model])
+            if clean_gguf:
+                argv.extend(["--hf-file", clean_gguf])
+        argv.extend(
+            [
+                "--alias",
+                clean_alias,
+                "--max-context",
+                str(max_model_len),
+                "--parallel",
+                str(max_num_seqs),
+            ]
+        )
         if include_runtime_bind:
             _validate_runtime_bind(host, port)
             argv.extend(["--host", host, "--port", str(port)])
@@ -1061,7 +1211,7 @@ def parse_and_validate_full_command(
     raw_command: str,
     expected_engine: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly parse and validate a full launch command for vLLM, SGLang, or llama.cpp.
+    """Strictly parse and validate a full launch command for vLLM, SGLang, llama.cpp, or PolyStrata.
 
     - Performs forbidden character/operator/control-char check BEFORE splitting.
     - Splits strictly on ASCII spaces (NO shell parsing).
@@ -1069,6 +1219,7 @@ def parse_and_validate_full_command(
       * ``vllm serve <org/repo> ...``
       * ``python3 -m sglang.launch_server --model-path <org/repo> ...``
       * ``llama-server --hf-repo <org/repo> ...``
+      * ``polystrata-server --hf-repo <org/repo> ...``
     - Rejects protected flags (``--host``, ``--port``, ``--api-key``, ``--model``, ``-m``,
       ``--chat-template``, ``--lora-modules``) and any non-allowlisted flag or out-of-range value.
     - Returns a structured dict suitable for persisting config fields + extra_args + canonical argv.
@@ -1174,11 +1325,39 @@ def parse_and_validate_full_command(
             argv.extend(["--parallel", str(max_num_seqs)])
         argv.extend(extra_argv)
 
+    elif tokens[0] == "polystrata-server":
+        engine = "polystrata"
+        if exp_eng and exp_eng != engine:
+            raise ValueError(f"Expected a '{exp_eng}' command, but got 'polystrata-server'.")
+        flag_tokens = tokens[1:]
+        parsed, extra_items = _parse_flag_tokens(engine, flag_tokens, allow_managed=True)
+        extra_argv = _flatten_items(extra_items)
+
+        model_val = parsed.get("--hf-repo")
+        if not model_val:
+            raise ValueError("polystrata-server command must include '--hf-repo <org/repo>'.")
+        model = str(model_val)
+        gguf_file = parsed.get("--hf-file")
+        served_name = parsed.get("--alias")
+        max_model_len = parsed.get("--max-context")
+        max_num_seqs = parsed.get("--parallel")
+
+        argv = ["polystrata-server", "--hf-repo", model]
+        if gguf_file is not None:
+            argv.extend(["--hf-file", gguf_file])
+        if served_name is not None:
+            argv.extend(["--alias", served_name])
+        if max_model_len is not None:
+            argv.extend(["--max-context", str(max_model_len)])
+        if max_num_seqs is not None:
+            argv.extend(["--parallel", str(max_num_seqs)])
+        argv.extend(extra_argv)
+
     else:
         raise ValueError(
             f"Unsupported launch binary {tokens[0]!r}. Command must start with "
             "'vllm serve <org/repo>', 'python3 -m sglang.launch_server --model-path <org/repo>', "
-            "or 'llama-server --hf-repo <org/repo>'."
+            "'llama-server --hf-repo <org/repo>', or 'polystrata-server --hf-repo <org/repo>'."
         )
 
     return {
@@ -1231,6 +1410,12 @@ def get_allowed_args_schema() -> dict[str, Any]:
                 "binary": ["llama-server"],
                 "flags": [_spec_to_dict(s) for s in LLAMA_CPP_FLAG_SPECS],
                 "managed_flags": [s.canonical for s in LLAMA_CPP_FLAG_SPECS if s.managed],
+                "protected_flags": protected_sorted,
+            },
+            "polystrata": {
+                "binary": ["polystrata-server"],
+                "flags": [_spec_to_dict(s) for s in POLYSTRATA_FLAG_SPECS],
+                "managed_flags": [s.canonical for s in POLYSTRATA_FLAG_SPECS if s.managed],
                 "protected_flags": protected_sorted,
             },
         },

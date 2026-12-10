@@ -142,6 +142,16 @@ _LLAMA_KV_BYTES_PER_ELEM: dict[str, tuple[float, str]] = {
     "iq4_nl": (0.5625, "IQ4_NL KV (4-bit)"),
 }
 
+_POLY_KV_BYTES_PER_ELEM: dict[str, tuple[float, str]] = {
+    "fp16": (2.0, "FP16 KV (16-bit)"),
+    "q8_0": (1.0625, "Q8_0 KV (8-bit)"),
+    "int8": (1.0, "INT8 KV (8-bit)"),
+    "int8k": (1.5, "INT8-K KV"),
+    "fp8": (1.0, "FP8 KV (8-bit)"),
+    "q4_0": (0.5625, "Q4_0 KV (4-bit)"),
+    "nvfp4": (0.5, "NVFP4 KV (4-bit)"),
+}
+
 
 def model_uses_calibrated_fp8_kv(model_id: str) -> bool:
     """True when checkpoint ships calibrated FP8 kv_cache_scheme scales honored by --kv-cache-dtype auto."""
@@ -193,6 +203,11 @@ def _resolve_kv_bytes_and_label(
             return _LLAMA_KV_BYTES_PER_ELEM[raw]
         return 2.0, "F16 KV (16-bit)"
 
+    if engine == "polystrata":
+        if raw in _POLY_KV_BYTES_PER_ELEM:
+            return _POLY_KV_BYTES_PER_ELEM[raw]
+        return 2.0, "FP16 KV (16-bit)"
+
     # vllm or sglang
     if raw == "nvfp4":
         return 0.5, "NVFP4 KV (4-bit)"
@@ -215,7 +230,7 @@ def _resolve_meta_weights_gib(
     if not isinstance(model_meta, dict):
         return None
 
-    if engine == "llama_cpp" or model_meta.get("format") == "gguf":
+    if engine in ("llama_cpp", "polystrata") or model_meta.get("format") == "gguf":
         quants = model_meta.get("gguf_quants")
         if isinstance(quants, list) and quants:
             target = (gguf_quant or model_meta.get("selected_gguf_quant") or "").strip().lower()
@@ -316,6 +331,56 @@ def _compute_ram_offload(
             "offload_gib": offload_gib,
             "recommended_gpu_layers": rec_gpu_layers,
             "recommended_flag": f"--n-gpu-layers {rec_gpu_layers}" if fits else None,
+            "host_ram_gib": host_ram_gib,
+            "fits_with_offload": fits,
+            "reason": reason,
+        }
+
+    if engine == "polystrata":
+        needed = min_required_vram > usable_vram_gib
+        if not needed:
+            return {
+                "supported": True,
+                "mode": "expert_tier",
+                "needed": False,
+                "offload_gib": 0.0,
+                "recommended_gpu_layers": None,
+                "recommended_flag": None,
+                "host_ram_gib": host_ram_gib,
+                "fits_with_offload": True,
+                "reason": (
+                    f"Weights and KV cache fit in {tier} GPU VRAM; PolyStrata can pin all hot experts on GPU."
+                ),
+            }
+
+        deficit_gib = min_required_vram - usable_vram_gib
+        offload_gib = round(min(weights_gib, max(1.0, deficit_gib + 1.0)), 2)
+        remaining_vram_for_kv = usable_vram_gib - max(0.0, weights_gib - offload_gib) - overhead_gib
+        kv_fits_on_gpu = remaining_vram_for_kv >= kv_per_seq_gib
+        fits = bool(offload_gib <= ram_budget_gib and kv_fits_on_gpu)
+        ram_mib = max(256, min(262144, int(math.ceil(offload_gib * 1024.0))))
+        if not kv_fits_on_gpu:
+            reason = (
+                f"KV cache ({kv_per_seq_gib} GiB) + dense workspace ({overhead_gib} GiB) exceed "
+                f"{tier} usable VRAM ({usable_vram_gib} GiB); lower context length or use --kv q8_0 / --basinkv."
+            )
+        elif fits:
+            reason = (
+                f"PolyStrata caches hot experts in {tier} VRAM and streams ~{offload_gib} GiB of cold experts "
+                f"from host RAM via --ram-experts-mib {ram_mib}."
+            )
+        else:
+            reason = (
+                f"Requires ~{offload_gib} GiB cold-expert RAM tier, exceeding 75% of host RAM "
+                f"({ram_budget_gib} GiB of {host_ram_gib} GiB)."
+            )
+        return {
+            "supported": True,
+            "mode": "expert_tier",
+            "needed": True,
+            "offload_gib": offload_gib,
+            "recommended_gpu_layers": None,
+            "recommended_flag": f"--ram-experts-mib {ram_mib}" if fits else None,
             "host_ram_gib": host_ram_gib,
             "fits_with_offload": fits,
             "reason": reason,
@@ -445,13 +510,13 @@ def _estimate_token_speed(
     # and incurs per-layer kernel launch overhead across 40-64 hybrid layers.
     effective_ratio = max(active_param_ratio, 0.14) if is_moe else 1.0
     if is_moe:
-        eff_low = 0.22 if engine == "llama_cpp" else 0.26
-        eff_high = 0.34 if engine == "llama_cpp" else 0.38
-        launch_floor_sec = 0.0075 if engine == "llama_cpp" else 0.0060
+        eff_low = 0.22 if engine in ("llama_cpp", "polystrata") else 0.26
+        eff_high = 0.34 if engine in ("llama_cpp", "polystrata") else 0.38
+        launch_floor_sec = 0.0075 if engine in ("llama_cpp", "polystrata") else 0.0060
     else:
-        eff_low = 0.45 if engine == "llama_cpp" else 0.50
-        eff_high = 0.62 if engine == "llama_cpp" else 0.68
-        launch_floor_sec = 0.0035 if engine == "llama_cpp" else 0.0030
+        eff_low = 0.45 if engine in ("llama_cpp", "polystrata") else 0.50
+        eff_high = 0.62 if engine in ("llama_cpp", "polystrata") else 0.68
+        launch_floor_sec = 0.0035 if engine in ("llama_cpp", "polystrata") else 0.0030
 
     offload_mode = ram_offload.get("mode")
     offload_gib_val = float(ram_offload.get("offload_gib") or 0.0)
@@ -462,7 +527,7 @@ def _estimate_token_speed(
         and offload_gib_val > 0.0
     )
 
-    if offload_active and offload_mode in ("weight_layers", "cpu_offload_gb"):
+    if offload_active and offload_mode in ("weight_layers", "cpu_offload_gb", "expert_tier"):
         cpu_weights_gib = min(weights_gib, offload_gib_val)
         gpu_weights_gib = max(0.0, weights_gib - cpu_weights_gib)
         gpu_active_gb = gpu_weights_gib * effective_ratio * gib_to_gb
@@ -602,7 +667,7 @@ def calculate_concurrency(
     weights or KV-cache architecture have not been verified (never fakes Qwen-27B numbers).
     """
     eng = (engine or "vllm").strip().lower()
-    if eng not in ("vllm", "sglang", "llama_cpp"):
+    if eng not in ("vllm", "sglang", "llama_cpp", "polystrata"):
         eng = "vllm"
 
     tier = _resolve_gpu_tier(gpu_name_or_tier, gpu_chain)
@@ -687,9 +752,9 @@ def calculate_concurrency(
             )
 
         assert kv_params is not None
-        estimate_source = "hf_gguf" if eng == "llama_cpp" else "hf_safetensors"
+        estimate_source = "hf_gguf" if eng in ("llama_cpp", "polystrata") else "hf_safetensors"
         total_weights_gib = resolved_weights
-        if eng == "llama_cpp":
+        if eng in ("llama_cpp", "polystrata"):
             ctx_buf = 1.6 if max_model_len >= 131072 else (0.8 if max_model_len >= 65536 else 0.0)
             overhead_gib = round(max(1.2, min(6.5, 0.8 + total_weights_gib * 0.05 + ctx_buf)), 2)
         else:
@@ -706,8 +771,8 @@ def calculate_concurrency(
         min_kv_denom = 0.05
     else:
         reason = (
-            "Verify a HuggingFace GGUF repository to compute VRAM & KV cache budget for llama.cpp."
-            if eng == "llama_cpp"
+            f"Verify a HuggingFace GGUF repository to compute VRAM & KV cache budget for {'PolyStrata' if eng == 'polystrata' else 'llama.cpp'}."
+            if eng in ("llama_cpp", "polystrata")
             else "Verify this custom model on HuggingFace to compute its VRAM & KV cache budget (weights or architecture unknown)."
         )
         return _unknown_result(
@@ -755,7 +820,7 @@ def calculate_concurrency(
     resident_weights_gib = total_weights_gib
     extra_kv_pool_gib = 0.0
     if offload_applied:
-        if ram_offload["mode"] in ("weight_layers", "cpu_offload_gb"):
+        if ram_offload["mode"] in ("weight_layers", "cpu_offload_gb", "expert_tier"):
             resident_weights_gib = round(max(0.0, total_weights_gib - float(ram_offload["offload_gib"])), 2)
         elif ram_offload["mode"] == "kv_hicache":
             extra_kv_pool_gib = float(ram_offload["offload_gib"])
@@ -767,15 +832,20 @@ def calculate_concurrency(
     denom = max(min_kv_denom, kv_per_seq_gib)
     raw_max = int(effective_kv_pool_gib // denom)
     fits_on_gpu = raw_max >= 1
-    # llama-server's --ctx-size is a total shared KV pool (max 1M tokens); cap full-context parallel slots accordingly
-    max_seq_cap = max(1, min(32, 1048576 // max(2048, max_model_len))) if eng == "llama_cpp" else 32
+    # llama-server's --ctx-size is a total shared KV pool (max 1M tokens); strata-poly caps batch slots at 16
+    if eng == "polystrata":
+        max_seq_cap = 16
+    elif eng == "llama_cpp":
+        max_seq_cap = max(1, min(32, 1048576 // max(2048, max_model_len)))
+    else:
+        max_seq_cap = 32
     recommended_seqs = max(1, min(max_seq_cap, raw_max))
 
-    # Build per-tier comparison table (include L4/T4 for llama_cpp or when weights fit)
+    # Build per-tier comparison table (include L4/T4 for GGUF engines or when weights fit)
     tiers_to_report: list[str] = ["G4", "H100", "A100"]
     chain_upper = {str(g).strip().upper() for g in (gpu_chain or [])}
     include_mid_tiers = (
-        eng == "llama_cpp"
+        eng in ("llama_cpp", "polystrata")
         or tier in ("L4", "T4")
         or bool(chain_upper & {"L4", "T4"})
         or (total_weights_gib + overhead_gib) < (GPU_TOTAL_VRAM_GIB["L4"] * gpu_mem_util)

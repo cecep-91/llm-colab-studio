@@ -1,4 +1,4 @@
-export type EngineId = "vllm" | "sglang" | "llama_cpp";
+export type EngineId = "vllm" | "sglang" | "llama_cpp" | "polystrata";
 
 export type GpuTier = "G4" | "H100" | "A100" | "L4" | "T4";
 
@@ -58,7 +58,7 @@ export interface ModelInspection {
 
 export interface RamOffloadPlan {
   supported: boolean | "unknown";
-  mode: "weight_layers" | "cpu_offload_gb" | "kv_hicache" | null;
+  mode: "weight_layers" | "cpu_offload_gb" | "kv_hicache" | "expert_tier" | null;
   needed: boolean;
   offload_gib: number | null;
   recommended_gpu_layers: number | null;
@@ -169,6 +169,7 @@ export interface RuntimeConfig {
   extra_vllm_args: string;
   extra_sglang_args?: string;
   extra_llama_args?: string;
+  extra_polystrata_args?: string;
   model_meta?: ModelInspection | null;
   retry_interval_sec: number;
   auto_ping_enabled: boolean;

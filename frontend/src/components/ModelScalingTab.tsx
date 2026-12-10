@@ -39,6 +39,7 @@ import {
   ALL_GPU_SPECS,
   CONTEXT_PRESETS,
   DEFAULT_EXTRA_LLAMA_ARGS,
+  DEFAULT_EXTRA_POLYSTRATA_ARGS,
   DEFAULT_EXTRA_SGLANG_ARGS,
   DEFAULT_EXTRA_VLLM_ARGS,
   DEFAULT_MODEL_ID,
@@ -77,8 +78,12 @@ function computeKvDtypeForPreview(
   engine: EngineId,
   extraVllmArgs: string,
   extraSglangArgs: string,
-  extraLlamaArgs: string
+  extraLlamaArgs: string,
+  extraPolystrataArgs = ""
 ): string {
+  if (engine === "polystrata") {
+    return getExtraFlagValue("polystrata", extraPolystrataArgs, "--kv") || "auto";
+  }
   if (engine === "llama_cpp") {
     const ctk = getExtraFlagValue("llama_cpp", extraLlamaArgs, "--cache-type-k") || "f16";
     const ctv = getExtraFlagValue("llama_cpp", extraLlamaArgs, "--cache-type-v") || "f16";
@@ -174,6 +179,9 @@ export function ModelScalingTab({
     config.extra_sglang_args ?? DEFAULT_EXTRA_SGLANG_ARGS
   );
   const [extraLlamaArgs, setExtraLlamaArgs] = useState(config.extra_llama_args ?? DEFAULT_EXTRA_LLAMA_ARGS);
+  const [extraPolystrataArgs, setExtraPolystrataArgs] = useState(
+    config.extra_polystrata_args ?? DEFAULT_EXTRA_POLYSTRATA_ARGS
+  );
 
   // HF model verification state
   const [modelMeta, setModelMeta] = useState<ModelInspection | null>(config.model_meta ?? null);
@@ -224,6 +232,7 @@ export function ModelScalingTab({
         config.extra_vllm_args ?? "",
         config.extra_sglang_args ?? "",
         config.extra_llama_args ?? "",
+        config.extra_polystrata_args ?? "",
         config.model_meta?.model_id ?? "",
         config.model_meta?.selected_gguf_quant ?? "",
         config.autostart,
@@ -278,6 +287,7 @@ export function ModelScalingTab({
     setExtraVllmArgs(config.extra_vllm_args ?? DEFAULT_EXTRA_VLLM_ARGS);
     setExtraSglangArgs(config.extra_sglang_args ?? DEFAULT_EXTRA_SGLANG_ARGS);
     setExtraLlamaArgs(config.extra_llama_args ?? DEFAULT_EXTRA_LLAMA_ARGS);
+    setExtraPolystrataArgs(config.extra_polystrata_args ?? DEFAULT_EXTRA_POLYSTRATA_ARGS);
     setModelMeta(config.model_meta ?? null);
     setInspectError(null);
     setAutostart(config.autostart);
@@ -321,7 +331,7 @@ export function ModelScalingTab({
 
   const launchBlockReason =
     gpuAvail?.reason ||
-    (engine === "llama_cpp"
+    (engine === "llama_cpp" || engine === "polystrata"
       ? "Requires a Google Colab account with eligible GPU access."
       : "Requires a Google Colab account with G4, H100, or A100 GPU access (80GB+ VRAM).");
 
@@ -340,11 +350,24 @@ export function ModelScalingTab({
   }, [modelMeta, model]);
 
   const activeExtraArgs =
-    engine === "sglang" ? extraSglangArgs : engine === "llama_cpp" ? extraLlamaArgs : extraVllmArgs;
+    engine === "sglang"
+      ? extraSglangArgs
+      : engine === "llama_cpp"
+      ? extraLlamaArgs
+      : engine === "polystrata"
+      ? extraPolystrataArgs
+      : extraVllmArgs;
 
   const kvDtypeForPreview = useMemo(
-    () => computeKvDtypeForPreview(engine, extraVllmArgs, extraSglangArgs, extraLlamaArgs),
-    [engine, extraLlamaArgs, extraSglangArgs, extraVllmArgs]
+    () =>
+      computeKvDtypeForPreview(
+        engine,
+        extraVllmArgs,
+        extraSglangArgs,
+        extraLlamaArgs,
+        extraPolystrataArgs
+      ),
+    [engine, extraLlamaArgs, extraPolystrataArgs, extraSglangArgs, extraVllmArgs]
   );
 
   const gpuMemUtilForPreview = useMemo(
@@ -366,6 +389,8 @@ export function ModelScalingTab({
   extraSglangArgsRef.current = extraSglangArgs;
   const extraLlamaArgsRef = useRef<string>(extraLlamaArgs);
   extraLlamaArgsRef.current = extraLlamaArgs;
+  const extraPolystrataArgsRef = useRef<string>(extraPolystrataArgs);
+  extraPolystrataArgsRef.current = extraPolystrataArgs;
   const maxLenRef = useRef<number>(maxLen);
   maxLenRef.current = maxLen;
   const enableRamOffloadRef = useRef<boolean>(enableRamOffload);
@@ -421,7 +446,7 @@ export function ModelScalingTab({
         engine,
         model: cleanModel,
         max_model_len: maxLen,
-        gguf_quant: engine === "llama_cpp" ? ggufQuant || undefined : undefined,
+        gguf_quant: engine === "llama_cpp" || engine === "polystrata" ? ggufQuant || undefined : undefined,
         kv_cache_dtype: kvDtypeForPreview,
         gpu_mem_util: gpuMemUtilForPreview,
         enable_ram_offload: enableRamOffload,
@@ -478,7 +503,7 @@ export function ModelScalingTab({
       .finally(() => setSchemaLoading(false));
   }, [advancedOpen, schema]);
 
-  const maxSeqsLimit = engine === "llama_cpp" ? 32 : 64;
+  const maxSeqsLimit = engine === "polystrata" ? 16 : engine === "llama_cpp" ? 32 : 64;
   const isPreviewKnown = preview.known !== false;
   const manualSeqsNum = clampNum(manualSeqsText, config.max_num_seqs || 1, 1, maxSeqsLimit, true);
   const effectiveSeqs =
@@ -531,6 +556,7 @@ export function ModelScalingTab({
     (preview.by_gpu?.L4 ?? 0) > 0 || (preview.by_gpu?.T4 ?? 0) > 0;
   const showMidGpuTiers =
     engine === "llama_cpp" ||
+    engine === "polystrata" ||
     gpuChain.some((g) => g === "L4" || g === "T4") ||
     previewAllowsMidGpus;
   const visibleGpuSpecs = showMidGpuTiers ? ALL_GPU_SPECS : HIGH_VRAM_GPU_SPECS;
@@ -594,7 +620,8 @@ export function ModelScalingTab({
               nextEngine,
               extraVllmArgsRef.current,
               extraSglangArgsRef.current,
-              extraLlamaArgsRef.current
+              extraLlamaArgsRef.current,
+              extraPolystrataArgsRef.current
             ),
             gpuMemUtilForPreview: computeGpuMemUtilForPreview(
               nextEngine,
@@ -614,8 +641,10 @@ export function ModelScalingTab({
       }
 
       if (insp.format === "gguf") {
-        nextEngine = "llama_cpp";
-        setEngine("llama_cpp");
+        const targetGgufEngine: EngineId =
+          engineRef.current === "polystrata" ? "polystrata" : "llama_cpp";
+        nextEngine = targetGgufEngine;
+        setEngine(targetGgufEngine);
         const chosen =
           insp.gguf_quants.find((q) => q.quant === insp.selected_gguf_quant) ||
           insp.gguf_quants[0] ||
@@ -632,7 +661,7 @@ export function ModelScalingTab({
         nextGgufQuant = "";
         setGgufQuant("");
         setGgufFile("");
-        if (engineRef.current === "llama_cpp") {
+        if (engineRef.current === "llama_cpp" || engineRef.current === "polystrata") {
           nextEngine = "vllm";
           setEngine("vllm");
         }
@@ -651,7 +680,8 @@ export function ModelScalingTab({
             nextEngine,
             extraVllmArgsRef.current,
             extraSglangArgsRef.current,
-            extraLlamaArgsRef.current
+            extraLlamaArgsRef.current,
+            extraPolystrataArgsRef.current
           ),
           gpuMemUtilForPreview: computeGpuMemUtilForPreview(
             nextEngine,
@@ -692,7 +722,9 @@ export function ModelScalingTab({
 
   function handleSelectGgufQuant(q: GgufQuantOption) {
     setFormDirty(true);
-    setEngine("llama_cpp");
+    if (engineRef.current !== "polystrata") {
+      setEngine("llama_cpp");
+    }
     setGgufQuant(q.quant);
     setGgufFile(q.primary_file);
     setCommandDirty(false);
@@ -709,7 +741,7 @@ export function ModelScalingTab({
     setCommandDirty(false);
     setCommandStatus("idle");
     setCommandError(null);
-    if (engine === "llama_cpp") {
+    if (engine === "llama_cpp" || engine === "polystrata") {
       setEngine("vllm");
     }
     setExtraVllmArgs((prev) => {
@@ -738,10 +770,16 @@ export function ModelScalingTab({
     setCommandDirty(false);
     setCommandStatus("idle");
     setCommandError(null);
-    if (nextEngine !== "llama_cpp") {
+    if (nextEngine !== "llama_cpp" && nextEngine !== "polystrata") {
       setGpuChain((prev) => {
         const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
         return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
+      });
+    }
+    if (nextEngine === "polystrata") {
+      setManualSeqsText((prev) => {
+        const parsed = Number.parseInt(prev, 10);
+        return Number.isFinite(parsed) && parsed > 16 ? "16" : prev;
       });
     }
   }
@@ -774,6 +812,7 @@ export function ModelScalingTab({
     setFormDirty(true);
     if (targetEngine === "sglang") setExtraSglangArgs(nextRaw);
     else if (targetEngine === "llama_cpp") setExtraLlamaArgs(nextRaw);
+    else if (targetEngine === "polystrata") setExtraPolystrataArgs(nextRaw);
     else setExtraVllmArgs(nextRaw);
     setCommandDirty(false);
     setCommandStatus("idle");
@@ -815,7 +854,7 @@ export function ModelScalingTab({
         setFormDirty(true);
         setEngine(p.engine);
         setModel(p.model);
-        if (p.engine === "llama_cpp") {
+        if (p.engine === "llama_cpp" || p.engine === "polystrata") {
           setGgufFile(p.gguf_file || "");
           if (p.gguf_file && activeModelMetaRef.current?.gguf_quants?.length) {
             const matchedQuant = activeModelMetaRef.current.gguf_quants.find(
@@ -823,7 +862,11 @@ export function ModelScalingTab({
             );
             if (matchedQuant) setGgufQuant(matchedQuant.quant);
           }
-          setExtraLlamaArgs(p.extra_args || "");
+          if (p.engine === "polystrata") {
+            setExtraPolystrataArgs(p.extra_args || "");
+          } else {
+            setExtraLlamaArgs(p.extra_args || "");
+          }
         } else if (p.engine === "sglang") {
           setExtraSglangArgs(p.extra_args || "");
         } else {
@@ -894,17 +937,18 @@ export function ModelScalingTab({
     }
 
     const finalEngine: EngineId = parsedOverride?.engine ?? engine;
+    const isFinalGguf = finalEngine === "llama_cpp" || finalEngine === "polystrata";
     const finalModel = (parsedOverride?.model ?? model).trim();
     const finalGgufFile =
-      finalEngine === "llama_cpp"
+      isFinalGguf
         ? (parsedOverride ? parsedOverride.gguf_file || "" : ggufFile).trim()
         : "";
     const finalModelMeta =
       activeModelMeta && activeModelMeta.model_id.trim().toLowerCase() === finalModel.toLowerCase()
         ? activeModelMeta
         : null;
-    let finalGgufQuant = finalEngine === "llama_cpp" ? ggufQuant.trim() : "";
-    if (parsedOverride && finalEngine === "llama_cpp") {
+    let finalGgufQuant = isFinalGguf ? ggufQuant.trim() : "";
+    if (parsedOverride && isFinalGguf) {
       const matchedQuant = finalGgufFile
         ? finalModelMeta?.gguf_quants?.find(
             (q) => q.primary_file.toLowerCase() === finalGgufFile.toLowerCase()
@@ -929,7 +973,11 @@ export function ModelScalingTab({
       parsedOverride?.engine === "sglang" ? parsedOverride.extra_args.trim() : extraSglangArgs.trim();
     const finalExtraLlama =
       parsedOverride?.engine === "llama_cpp" ? parsedOverride.extra_args.trim() : extraLlamaArgs.trim();
-    const allowMidGpusOnSave = finalEngine === "llama_cpp" || previewAllowsMidGpus;
+    const finalExtraPolystrata =
+      parsedOverride?.engine === "polystrata"
+        ? parsedOverride.extra_args.trim()
+        : extraPolystrataArgs.trim();
+    const allowMidGpusOnSave = isFinalGguf || previewAllowsMidGpus;
     const finalGpuChain: GpuTier[] = allowMidGpusOnSave
       ? gpuChain
       : (() => {
@@ -958,6 +1006,7 @@ export function ModelScalingTab({
         extra_vllm_args: finalExtraVllm,
         extra_sglang_args: finalExtraSglang,
         extra_llama_args: finalExtraLlama,
+        extra_polystrata_args: finalExtraPolystrata,
         model_meta: finalModelMeta,
         autostart,
         auto_ping_enabled: autoPing,
@@ -1006,21 +1055,22 @@ export function ModelScalingTab({
   }
 
   const engineDisplayShort = getEngineDisplay(engine).short;
-  const engineAliasFlag = engine === "llama_cpp" ? "--alias" : "--served-model-name";
+  const isGgufEngine = engine === "llama_cpp" || engine === "polystrata";
+  const engineAliasFlag = isGgufEngine ? "--alias" : "--served-model-name";
   const ramOffload = preview.ram_offload;
   const tokenSpeed = preview.token_speed_estimate;
 
   const modelFormatMismatch: "need_gguf" | "need_safetensors" | null = useMemo(() => {
     const clean = model.trim();
     if (!clean) return null;
-    if (engine === "llama_cpp") {
+    if (isGgufEngine) {
       if (activeModelMeta?.format === "safetensors") return "need_gguf";
       if (!activeModelMeta && !/gguf/i.test(clean)) return "need_gguf";
     } else {
       if (activeModelMeta?.format === "gguf" || /gguf/i.test(clean)) return "need_safetensors";
     }
     return null;
-  }, [engine, model, activeModelMeta]);
+  }, [isGgufEngine, model, activeModelMeta]);
 
   return (
     <div className="flex flex-col gap-6 pb-4">
@@ -1033,7 +1083,7 @@ export function ModelScalingTab({
             <div className="flex flex-col gap-0.5">
               <AlertTitle>
                 {connectedEmail
-                  ? engine === "llama_cpp"
+                  ? isGgufEngine
                     ? "Eligible GPU Access Unavailable on This Account"
                     : "80GB+ GPU Access Unavailable on This Account"
                   : "Google Colab Account Not Connected"}
@@ -1101,6 +1151,8 @@ export function ModelScalingTab({
                       ? "FP8 / Safetensors · --cpu-offload-gb & Qwen4 nightly"
                       : opt.id === "sglang"
                       ? "RadixAttention (Py3.12 venv) · HiCache KV offload"
+                      : opt.id === "polystrata"
+                      ? "Tiered GPU/RAM GGUF · Strata-Poly & --basinkv"
                       : "Quantized GGUF CUDA · -ngl & MoE CPU offload";
                   return (
                     <button
@@ -1157,7 +1209,7 @@ export function ModelScalingTab({
             <div className="space-y-1.5 lg:col-span-7">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <Label htmlFor="custom-hf-input">HuggingFace Repository (org/repo)</Label>
-                {engine !== "llama_cpp" && model.trim() !== DEFAULT_MODEL_ID ? (
+                {!isGgufEngine && model.trim() !== DEFAULT_MODEL_ID ? (
                   <button
                     type="button"
                     onClick={handleUseDefaultModel}
@@ -1182,7 +1234,7 @@ export function ModelScalingTab({
                     setInspectError(null);
                     setCommandDirty(false);
                   }}
-                  placeholder={engine === "llama_cpp" ? "org/model-gguf" : DEFAULT_MODEL_ID}
+                  placeholder={isGgufEngine ? "org/model-gguf" : DEFAULT_MODEL_ID}
                 />
                 <ActionTooltip
                   content="Inspect this HuggingFace repo to verify weights, precision, GGUF quants, and KV cache architecture"
@@ -1214,12 +1266,12 @@ export function ModelScalingTab({
                 <div className="flex flex-col gap-0.5">
                   <div className="font-medium text-foreground">
                     {modelFormatMismatch === "need_gguf"
-                      ? "Repository may not contain GGUF weights for llama.cpp"
+                      ? `Repository may not contain GGUF weights for ${engineDisplayShort}`
                       : `GGUF repository selected for ${engineDisplayShort}`}
                   </div>
                   <p className="text-muted-foreground leading-relaxed">
                     {modelFormatMismatch === "need_gguf"
-                      ? "llama.cpp requires a GGUF repository. Enter a GGUF HuggingFace repo above and click Verify Model."
+                      ? `${engineDisplayShort} requires a GGUF repository. Enter a GGUF HuggingFace repo above and click Verify Model.`
                       : `${engineDisplayShort} expects FP8 / Safetensors weights rather than GGUF. Enter a Safetensors repo above or use the default Qwen4 35B-A3B FP8 checkpoint.`}
                   </p>
                 </div>
@@ -1375,7 +1427,7 @@ export function ModelScalingTab({
                 </div>
               ) : null}
             </div>
-          ) : engine === "llama_cpp" && (ggufFile || ggufQuant) ? (
+          ) : isGgufEngine && (ggufFile || ggufQuant) ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <Badge variant="outline" className="font-mono">
@@ -1451,6 +1503,8 @@ export function ModelScalingTab({
                 {isPreviewKnown && preview.kv_per_session_gib != null
                   ? engine === "llama_cpp"
                     ? `llama-server shares --ctx-size across --parallel slots via Unified KV Cache (~${preview.kv_per_session_gib} GiB per full-length slot; 1M total token cap).`
+                    : engine === "polystrata"
+                    ? `PolyStrata reserves ~${preview.kv_per_session_gib} GiB KV cache per full-length slot across --parallel slots (max 16).`
                     : `Each session reserves ${preview.kv_per_session_gib} GiB of KV cache at full length.`
                   : "Per-session KV size will appear once the model architecture is verified on HuggingFace."}
               </div>
@@ -1706,6 +1760,8 @@ export function ModelScalingTab({
                   <Badge variant={ramOffload.needed ? "warning" : "outline"} className="font-mono text-[10px]">
                     {ramOffload.mode === "weight_layers"
                       ? `Layer Offload (${ramOffload.recommended_gpu_layers != null ? `-ngl ${ramOffload.recommended_gpu_layers}` : "-ngl"})`
+                      : ramOffload.mode === "expert_tier"
+                      ? `Expert Tier Offload (${ramOffload.recommended_flag || "--ram-experts-mib"})`
                       : ramOffload.mode === "cpu_offload_gb"
                       ? `CPU Weight Offload (${ramOffload.recommended_flag || "--cpu-offload-gb"})`
                       : `KV HiCache (${ramOffload.recommended_flag ? ramOffload.recommended_flag.replace("--enable-hierarchical-cache ", "") : "--hicache-size"})`}
@@ -1761,7 +1817,7 @@ export function ModelScalingTab({
               <div className="text-xs text-muted-foreground">
                 {isPreviewKnown
                   ? `Automatically tunes ${
-                      engine === "llama_cpp"
+                      isGgufEngine
                         ? "--parallel"
                         : engine === "sglang"
                         ? "--max-running-requests"
@@ -1826,6 +1882,7 @@ export function ModelScalingTab({
         extraVllmArgs={extraVllmArgs}
         extraSglangArgs={extraSglangArgs}
         extraLlamaArgs={extraLlamaArgs}
+        extraPolystrataArgs={extraPolystrataArgs}
         onUpdateEngineExtraArgs={updateEngineExtraArgs}
         advancedOpen={advancedOpen}
         onToggleAdvanced={() => setAdvancedOpen((v) => !v)}

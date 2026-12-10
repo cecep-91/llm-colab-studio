@@ -138,6 +138,22 @@ describe("buildGeneratedCommand", () => {
     expect(capped).toContain("--ctx-size 1048576 --parallel 8");
   });
 
+  it("generates PolyStrata commands with expert-tier offload flags", () => {
+    const cmd = buildGeneratedCommand({
+      engine: "polystrata",
+      model: "unsloth/Qwen3.6-35B-A3B-GGUF",
+      ggufFile: "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+      servedName: "qwen36-poly",
+      maxLen: 32768,
+      seqs: 4,
+      extraArgs: "--kv q8_0 --basinkv --ram-experts-mib 8192",
+      ramOffloadFlag: "--ram-experts-mib 16384",
+    });
+    expect(cmd).toBe(
+      "polystrata-server --hf-repo unsloth/Qwen3.6-35B-A3B-GGUF --hf-file Qwen3.6-35B-A3B-Q4_K_M.gguf --alias qwen36-poly --max-context 32768 --parallel 4 --kv q8_0 --basinkv --ram-experts-mib 16384"
+    );
+  });
+
   it("formats TPS ranges and flag constraints", () => {
     expect(formatTpsRange(4.26, 8.94)).toBe("~4.3–8.9 tok/s");
     expect(formatTpsRange(24.4, 38.6)).toBe("~24–39 tok/s");

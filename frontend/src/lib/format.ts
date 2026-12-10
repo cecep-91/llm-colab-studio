@@ -29,6 +29,9 @@ export function getEngineDisplay(engine?: EngineId): {
   short: string;
   loadStep: string;
 } {
+  if (engine === "polystrata") {
+    return { badge: "GGUF · PolyStrata", short: "PolyStrata", loadStep: "2. Load PolyStrata" };
+  }
   if (engine === "llama_cpp") {
     return { badge: "GGUF · llama.cpp", short: "llama.cpp", loadStep: "2. Load GGUF" };
   }

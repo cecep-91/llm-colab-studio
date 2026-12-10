@@ -76,6 +76,7 @@ export function createSnapshot(overrides: {
       extra_vllm_args: "--gpu-memory-utilization 0.92 --enable-chunked-prefill",
       extra_sglang_args: "--mem-fraction-static 0.88",
       extra_llama_args: "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999",
+      extra_polystrata_args: "",
       model_meta: null,
       retry_interval_sec: 30,
       auto_ping_enabled: true,

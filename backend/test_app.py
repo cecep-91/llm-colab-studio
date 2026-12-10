@@ -100,6 +100,10 @@ from backend.remote_scripts import (  # noqa: E402
     LLAMA_CPP_PINNED_ASSETS,
     LLAMA_CPP_PINNED_COMMIT,
     LLAMA_CPP_PINNED_TAG,
+    POLYSTRATA_PINNED_ASSET,
+    POLYSTRATA_PINNED_COMMIT,
+    POLYSTRATA_PINNED_TAG,
+    build_remote_polystrata_launch_code,
 )
 
 
@@ -1889,6 +1893,7 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
                     "--reasoning-parser qwen3 --tool-call-parser qwen3_coder"
                 ),
                 "extra_llama_args": "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999",
+                "extra_polystrata_args": "",
             }
         )
 
@@ -1910,7 +1915,7 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
             self.assertEqual(schema_resp.status_code, 200)
             self.assertEqual(schema_resp.headers.get("cache-control"), "no-store")
             schema_body = schema_resp.json()
-            self.assertEqual(set(schema_body["engines"].keys()), {"vllm", "sglang", "llama_cpp"})
+            self.assertEqual(set(schema_body["engines"].keys()), {"vllm", "sglang", "llama_cpp", "polystrata"})
             self.assertIn("--host", schema_body["protected_flags"])
             self.assertIn("--port", schema_body["protected_flags"])
             self.assertIn("--api-key", schema_body["protected_flags"])
@@ -1973,6 +1978,9 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
                 {"extra_sglang_args": "--api-key steal"},
                 {"extra_llama_args": "--flash-attn on | cat /etc/passwd"},
                 {"extra_llama_args": "--alias override"},
+                {"extra_polystrata_args": "--kv q8_0 && id"},
+                {"extra_polystrata_args": "--parallel 4"},
+                {"extra_polystrata_args": "--kv-whole --kv-resident 2048"},
                 {"gguf_file": "../../etc/passwd.gguf"},
                 {"gguf_file": "/etc/passwd.gguf"},
                 {"gguf_file": "model.gguf;id"},
@@ -2087,6 +2095,32 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
                 self.assertEqual(body_ll["config"]["gpu_chain"], ["G4", "A100", "L4", "T4"])
                 self.assertTrue(body_ll["launch_command_preview"].startswith("llama-server --hf-repo "))
                 self.assertIn("--ctx-size 32768 --parallel 2", body_ll["launch_command_preview"])
+
+                # 4. Valid polystrata-server GGUF full command edit + expert_tier args + parallel<=16
+                poly_cmd = (
+                    "polystrata-server --hf-repo unsloth/Qwen3.6-35B-A3B-GGUF "
+                    "--hf-file Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf "
+                    "--alias qwen36-poly --max-context 65536 --parallel 4 "
+                    "--kv q8_0 --ram-experts-mib 16384 --basinkv"
+                )
+                r_ps = client.post("/api/launch-command/validate", json={"command": poly_cmd, "engine": "polystrata"})
+                self.assertEqual(r_ps.status_code, 200)
+                self.assertEqual(r_ps.json()["parsed"]["engine"], "polystrata")
+                self.assertEqual(r_ps.json()["parsed"]["max_model_len"], 65536)
+                self.assertEqual(r_ps.json()["parsed"]["max_num_seqs"], 4)
+                self.assertEqual(r_ps.json()["parsed"]["gguf_file"], "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+
+                save_ps = client.post(
+                    "/api/config",
+                    json={"launch_command": poly_cmd, "gpu_chain": ["G4", "A100", "L4", "T4"]},
+                )
+                self.assertEqual(save_ps.status_code, 200)
+                body_ps = save_ps.json()
+                self.assertEqual(body_ps["config"]["engine"], "polystrata")
+                self.assertEqual(body_ps["config"]["max_num_seqs"], 4)
+                self.assertTrue(body_ps["launch_command_preview"].startswith("polystrata-server --hf-repo "))
+                self.assertIn("--max-context 65536 --parallel 4", body_ps["launch_command_preview"])
+                self.assertIn("--basinkv", body_ps["launch_command_preview"])
 
                 # Verify /api/state exposes preview, schema, and all 5 GPU tiers
                 st = client.get("/api/state").json()
@@ -2573,8 +2607,25 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
             hf_token="hf_mock_llama_tok",
             vllm_api_key="sk-mock-llama-key",
         )
+        poly_code = build_remote_polystrata_launch_code(
+            model="unsloth/Qwen3.6-35B-A3B-GGUF",
+            served_name="qwen36-poly",
+            max_num_seqs=4,
+            cfg={
+                "max_model_len": 32768,
+                "gguf_file": "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+                "extra_polystrata_args": "--kv q8_0 --ram-experts-mib 16384 --basinkv",
+            },
+            hf_token="hf_mock_poly_tok",
+            vllm_api_key="sk-mock-poly-key",
+        )
 
-        for label, code in (("vllm", vllm_code), ("sglang", sglang_code), ("llama_cpp", llama_code)):
+        for label, code in (
+            ("vllm", vllm_code),
+            ("sglang", sglang_code),
+            ("llama_cpp", llama_code),
+            ("polystrata", poly_code),
+        ):
             # Must be syntactically valid Python
             compile(code, f"<{label}_remote>", "exec")
             self.assertIn("shell=False", code, f"{label} must explicitly use shell=False")
@@ -2611,10 +2662,60 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
         self.assertNotIn("--api-key", llama_cfg["cmd_argv"])
         self.assertIn("safe_cmd", llama_code)
         self.assertNotIn("urlretrieve", llama_code)
-        self.assertIn("timeout=120", llama_code)
-        self.assertIn("max_arch_bytes = 768 * 1024 * 1024", llama_code)
+        self.assertIn("timeout=180", llama_code)
+        self.assertIn("max_bytes=768 * 1024 * 1024", llama_code)
         self.assertIn("os.path.isabs(member.linkname)", llama_code)
         self.assertIn("elif not (member.isfile() or member.isdir()):", llama_code)
+
+        # polystrata specific safety & pinned release checks
+        poly_cfg = _extract_remote_cfg(poly_code)
+        self.assertIn(POLYSTRATA_PINNED_TAG, poly_code)
+        self.assertIn(POLYSTRATA_PINNED_COMMIT, poly_code)
+        self.assertIn(POLYSTRATA_PINNED_ASSET[0], poly_code)
+        self.assertIn(POLYSTRATA_PINNED_ASSET[2], poly_code)
+        self.assertIn('env["STRATA_API_KEY"]', poly_code)
+        self.assertIn('env.pop("STRATA_API_KEY", None)', poly_code)
+        self.assertIn("strata_tokenizer.py", poly_code)
+        self.assertIn('"terminal", "serve", "server.py"', poly_code)
+        self.assertNotIn("--api-key", poly_cfg["cmd_argv"])
+        self.assertNotIn("--batch", poly_cfg["cmd_argv"])
+        self.assertIn("--max-context", poly_cfg["cmd_argv"])
+        self.assertIn("--parallel", poly_cfg["cmd_argv"])
+
+        poly_concurrency = calculate_concurrency(
+            model_id="unsloth/Qwen3.6-35B-A3B-GGUF",
+            max_model_len=32768,
+            gpu_name_or_tier="L4",
+            engine="polystrata",
+            model_meta={
+                "verified": True,
+                "model_id": "unsloth/Qwen3.6-35B-A3B-GGUF",
+                "format": "gguf",
+                "weights_gib": 23.0,
+                "detected_bits": 4.5,
+                "kv_params": {
+                    "num_hidden_layers": 40,
+                    "full_attention_layers": 10,
+                    "linear_attention_layers": 30,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "fp8_kv_calibrated": False,
+                    "linear_state_gib_per_seq": 0.08,
+                    "is_moe": True,
+                    "active_param_ratio": 0.086,
+                },
+            },
+            gguf_quant="UD-Q4_K_XL",
+            kv_cache_dtype="q8_0",
+            enable_ram_offload=True,
+            detected_ram_gib=53.0,
+        )
+        self.assertTrue(poly_concurrency["known"])
+        self.assertEqual(poly_concurrency["ram_offload"]["mode"], "expert_tier")
+        self.assertTrue(poly_concurrency["ram_offload"]["needed"])
+        self.assertTrue(poly_concurrency["ram_offload"]["fits_with_offload"])
+        self.assertIn("--ram-experts-mib", poly_concurrency["ram_offload"]["recommended_flag"])
+        self.assertGreaterEqual(poly_concurrency["recommended_seqs"], 1)
 
         # sglang specific checks
         self.assertIn("sglang.launch_server", sglang_code)
@@ -4552,11 +4653,13 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.If)
-                and isinstance(node.test, ast.Call)
-                and isinstance(node.test.func, ast.Attribute)
-                and isinstance(node.test.func.value, ast.Name)
-                and node.test.func.value.id == "arch_path"
-                and node.test.func.attr == "endswith"
+                and isinstance(node.test, ast.BoolOp)
+                and node.test.values
+                and isinstance(node.test.values[0], ast.Call)
+                and isinstance(node.test.values[0].func, ast.Attribute)
+                and isinstance(node.test.values[0].func.value, ast.Name)
+                and node.test.values[0].func.value.id == "dest_path"
+                and node.test.values[0].func.attr == "endswith"
             ):
                 extract_if = node
                 break
@@ -4612,7 +4715,7 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
             exec(
                 extract_code,
                 {
-                    "arch_path": tar_path,
+                    "dest_path": tar_path,
                     "target_root": tar_target,
                     "tarfile": tarfile,
                     "zipfile": zipfile,
@@ -4646,7 +4749,7 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
             exec(
                 extract_code,
                 {
-                    "arch_path": zip_path,
+                    "dest_path": zip_path,
                     "target_root": zip_target,
                     "tarfile": tarfile,
                     "zipfile": zipfile,

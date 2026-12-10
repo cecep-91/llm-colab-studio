@@ -9,22 +9,30 @@ import { createSnapshot } from "./fixtures";
 function HarnessAdvancedEditor() {
   const [extraVllm, setExtraVllm] = useState("--gpu-memory-utilization 0.92 --enable-chunked-prefill");
   const [extraLlama, setExtraLlama] = useState("--n-gpu-layers 999 --jinja");
-  const [engine, setEngine] = useState<"vllm" | "sglang" | "llama_cpp">("vllm");
+  const [extraPoly, setExtraPoly] = useState("--kv q8_0");
+  const [engine, setEngine] = useState<"vllm" | "sglang" | "llama_cpp" | "polystrata">("vllm");
 
   return (
     <TooltipProvider>
       <button type="button" onClick={() => setEngine("llama_cpp")}>
         Switch to Llama
       </button>
+      <button type="button" onClick={() => setEngine("polystrata")}>
+        Switch to PolyStrata
+      </button>
       <AdvancedCommandEditor
         engine={engine}
-        engineDisplayShort={engine === "llama_cpp" ? "llama.cpp" : "vLLM"}
+        engineDisplayShort={
+          engine === "llama_cpp" ? "llama.cpp" : engine === "polystrata" ? "PolyStrata" : "vLLM"
+        }
         extraVllmArgs={extraVllm}
         extraSglangArgs="--mem-fraction-static 0.88"
         extraLlamaArgs={extraLlama}
+        extraPolystrataArgs={extraPoly}
         onUpdateEngineExtraArgs={(target, next) => {
           if (target === "vllm") setExtraVllm(next);
           if (target === "llama_cpp") setExtraLlama(next);
+          if (target === "polystrata") setExtraPoly(next);
         }}
         advancedOpen={true}
         onToggleAdvanced={() => {}}
@@ -43,6 +51,7 @@ function HarnessAdvancedEditor() {
       />
       <output data-testid="vllm-raw">{extraVllm}</output>
       <output data-testid="llama-raw">{extraLlama}</output>
+      <output data-testid="poly-raw">{extraPoly}</output>
     </TooltipProvider>
   );
 }
@@ -77,6 +86,12 @@ describe("AdvancedCommandEditor numeric drafts and ModelScalingTab fixes", () =>
     expect(ngl.value).toBe("");
     fireEvent.blur(ngl);
     expect(ngl.value).toBe("999");
+
+    // Switch to PolyStrata and toggle --basinkv
+    fireEvent.click(screen.getByRole("button", { name: /Switch to PolyStrata/i }));
+    const basin = screen.getByLabelText(/Basin KV Compression/i);
+    fireEvent.click(basin);
+    expect(screen.getByTestId("poly-raw").textContent).toContain("--basinkv");
   });
 
   it("does not fire redundant /api/concurrency/preview on mount, awaits onSaved before onRestartEngine, and strips L4/T4 for high-VRAM vLLM save", async () => {

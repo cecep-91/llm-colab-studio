@@ -85,8 +85,11 @@ from backend.launch_args import (
 from backend.remote_scripts import (
     LLAMA_CPP_PINNED_COMMIT,
     LLAMA_CPP_PINNED_TAG,
+    POLYSTRATA_PINNED_COMMIT,
+    POLYSTRATA_PINNED_TAG,
     SGLANG_QWEN4_PR_COMMIT,
     build_remote_llama_launch_code,
+    build_remote_polystrata_launch_code,
     build_remote_probe_code,
     build_remote_sglang_launch_code,
     build_remote_ssh_host_key_probe_code,
@@ -137,6 +140,7 @@ DEFAULT_EXTRA_SGLANG_ARGS = (
 DEFAULT_EXTRA_LLAMA_ARGS = (
     "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --n-gpu-layers 999"
 )
+DEFAULT_EXTRA_POLYSTRATA_ARGS = ""
 
 LOCKED_PRECISION = {
     "id": "fp8_weights_bf16_kv",
@@ -166,6 +170,8 @@ def _extra_args_key_for_engine(engine: str) -> str:
         return "extra_sglang_args"
     if eng == "llama_cpp":
         return "extra_llama_args"
+    if eng == "polystrata":
+        return "extra_polystrata_args"
     return "extra_vllm_args"
 
 
@@ -229,6 +235,7 @@ class ColabEngineController:
             "extra_vllm_args": DEFAULT_EXTRA_VLLM_ARGS,
             "extra_sglang_args": DEFAULT_EXTRA_SGLANG_ARGS,
             "extra_llama_args": DEFAULT_EXTRA_LLAMA_ARGS,
+            "extra_polystrata_args": DEFAULT_EXTRA_POLYSTRATA_ARGS,
             "model_meta": None,
             "retry_interval_sec": 60,
             "auto_ping_enabled": True,
@@ -520,6 +527,10 @@ class ColabEngineController:
             kv_dtype = parsed.get("--kv-cache-dtype")
             return gpu_mem_util, str(kv_dtype) if kv_dtype else None
 
+        if eng == "polystrata":
+            kv_dtype = parsed.get("--kv")
+            return 0.92, str(kv_dtype) if kv_dtype else None
+
         # llama_cpp
         ctk = parsed.get("--cache-type-k")
         ctv = parsed.get("--cache-type-v")
@@ -550,7 +561,7 @@ class ColabEngineController:
     @staticmethod
     def _allows_mid_tier_gpus_for_cfg(cfg: dict[str, Any]) -> bool:
         eng = str(cfg.get("engine") or "vllm").strip().lower()
-        if eng == "llama_cpp":
+        if eng in ("llama_cpp", "polystrata"):
             return True
         meta = cfg.get("model_meta")
         model_id = str(cfg.get("model") or "").strip().lower()
@@ -804,7 +815,7 @@ class ColabEngineController:
 
         for int_key, lo, hi in (
             ("max_model_len", 2048, 1048576),
-            ("max_num_seqs", 1, 32 if cfg["engine"] == "llama_cpp" else 64),
+            ("max_num_seqs", 1, 16 if cfg["engine"] == "polystrata" else (32 if cfg["engine"] == "llama_cpp" else 64)),
             ("retry_interval_sec", 15, 3600),
             ("auto_ping_interval_sec", 20, 300),
             ("idle_stop_minutes", 5, 720),
@@ -862,6 +873,7 @@ class ColabEngineController:
             ("extra_vllm_args", "vllm"),
             ("extra_sglang_args", "sglang"),
             ("extra_llama_args", "llama_cpp"),
+            ("extra_polystrata_args", "polystrata"),
         ):
             if extra_key in patch:
                 raw_extra = "" if patch[extra_key] is None else str(patch[extra_key])
@@ -876,7 +888,7 @@ class ColabEngineController:
             cfg["engine"] = parsed["engine"]
             cfg["model"] = parsed["model"]
             model_changed = parsed["model"].lower() != prev_model.lower()
-            if parsed["engine"] == "llama_cpp":
+            if parsed["engine"] in ("llama_cpp", "polystrata"):
                 if parsed["gguf_file"]:
                     cfg["gguf_file"] = parsed["gguf_file"]
                     if model_changed and "gguf_quant" not in patch:
@@ -907,7 +919,7 @@ class ColabEngineController:
             ):
                 cfg["model_meta"] = None
             elif (
-                parsed["engine"] == "llama_cpp"
+                parsed["engine"] in ("llama_cpp", "polystrata")
                 and parsed["gguf_file"]
                 and isinstance(existing_meta, dict)
                 and isinstance(existing_meta.get("gguf_quants"), list)
@@ -936,7 +948,9 @@ class ColabEngineController:
             filtered = [g for g in cfg["gpu_chain"] if g in ALLOWED_GPUS]
             cfg["gpu_chain"] = filtered or list(ALLOWED_GPUS)
 
-        if cfg["engine"] == "llama_cpp" and int(cfg["max_num_seqs"]) > 32:
+        if cfg["engine"] == "polystrata" and int(cfg["max_num_seqs"]) > 16:
+            cfg["max_num_seqs"] = 16
+        elif cfg["engine"] == "llama_cpp" and int(cfg["max_num_seqs"]) > 32:
             cfg["max_num_seqs"] = 32
 
         # Precompute auto-concurrency on the candidate so DB and memory stay identical
@@ -3163,13 +3177,30 @@ class ColabEngineController:
             self.state["phase"] = "bootstrapping_vllm"
 
         eff_extra = self._effective_extra_args(cfg, rec)
-        engine_label = {"vllm": "vLLM", "sglang": "SGLang", "llama_cpp": "llama-server (GGUF)"}.get(engine, engine)
+        engine_label = {
+            "vllm": "vLLM",
+            "sglang": "SGLang",
+            "llama_cpp": "llama-server (GGUF)",
+            "polystrata": "PolyStrata (GGUF)",
+        }.get(engine, engine)
         self.log(
             f"Deploying {cfg['model']} via {engine_label} as '{served_name}' "
             f"(max_num_seqs={effective_seqs}, recommended={rec.get('recommended_seqs')})..."
         )
         if engine == "llama_cpp":
             code = build_remote_llama_launch_code(
+                cfg["model"],
+                served_name=served_name,
+                max_num_seqs=effective_seqs,
+                cfg=cfg,
+                hf_token=ev.get("HF_TOKEN", ""),
+                vllm_api_key=ev.get("VLLM_API_KEY", ""),
+                force_restart=force_restart,
+                extra_args_override=eff_extra,
+            )
+            exec_timeout = 900
+        elif engine == "polystrata":
+            code = build_remote_polystrata_launch_code(
                 cfg["model"],
                 served_name=served_name,
                 max_num_seqs=effective_seqs,

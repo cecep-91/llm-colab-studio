@@ -33,6 +33,30 @@ LLAMA_CPP_PINNED_ASSETS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
+# Pinned simplexai-labs/PolyStrata release tag, commit SHA, prebuilt CUDA 13.0 x64 tarball, and verified SHA-256 digest.
+POLYSTRATA_PINNED_TAG = "v0.2.20-poly.12"
+POLYSTRATA_PINNED_COMMIT = "461eeedf3863208539302fe731624cfc2dbfd16e"
+POLYSTRATA_PINNED_ASSET: tuple[str, str, str] = (
+    "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz",
+    "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz",
+    "ab51d2677c1d518257a7ab624649d1370028f5e951fb27f3da0eebd3a3189e74",
+)
+POLYSTRATA_SUPPORTED_ARCHS: tuple[str, ...] = (
+    "qwen4exp",
+    "glm5-next",
+    "glm5next",
+    "qwen35moe",
+    "clover_moe",
+    "gemma4",
+    "deepseek4",
+    "lfm2moe",
+    "flint",
+    "kolibri1",
+    "laguna",
+    "inkling2_loop",
+    "inkling2",
+)
+
 _LOCAL_GGUF_PLACEHOLDER = "/content/__LOCAL_GGUF_PLACEHOLDER__.gguf"
 
 # Single source of truth for GGUF filtering rules shared with backend/hf_inspector.py
@@ -74,6 +98,178 @@ _SHARD_REGEX_STR = (
     if _GGUF_SHARD_PATTERN is not None
     else r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$"
 )
+
+_REMOTE_SAFE_ARCHIVE_HELPER = r"""
+def _download_verified_archive(url, expected_prefix, expected_sha256, dest_path, extract_root, max_bytes=768 * 1024 * 1024):
+    if not str(url).startswith(expected_prefix):
+        raise RuntimeError("Unexpected release asset URL: " + str(url))
+    dl_req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "llm-colab-studio-bootstrap/1.0"},
+    )
+    dl_bytes = 0
+    hasher = hashlib.sha256()
+    with urllib.request.urlopen(dl_req, timeout=180) as dl_resp, open(dest_path, "wb") as out_f:
+        while True:
+            chunk = dl_resp.read(1024 * 1024)
+            if not chunk:
+                break
+            dl_bytes += len(chunk)
+            if dl_bytes > max_bytes:
+                raise RuntimeError("Release archive exceeded size cap.")
+            hasher.update(chunk)
+            out_f.write(chunk)
+    actual_sha256 = hasher.hexdigest().lower()
+    if not hmac.compare_digest(actual_sha256, str(expected_sha256).lower()):
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        raise RuntimeError(
+            "SHA-256 verification failed (expected " + str(expected_sha256) + ", got " + actual_sha256 + ")."
+        )
+    target_root = os.path.realpath(extract_root)
+    os.makedirs(target_root, exist_ok=True)
+    if dest_path.endswith(".tar.gz") or dest_path.endswith(".tgz"):
+        with tarfile.open(dest_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                dest = os.path.realpath(os.path.join(target_root, member.name))
+                if not (dest.startswith(target_root + os.sep) or dest == target_root):
+                    continue
+                if member.issym():
+                    if os.path.isabs(member.linkname):
+                        continue
+                    link_dest = os.path.realpath(os.path.join(os.path.dirname(dest), member.linkname))
+                    if not (link_dest.startswith(target_root + os.sep) or link_dest == target_root):
+                        continue
+                elif not (member.isfile() or member.isdir()):
+                    continue
+                tf.extract(member, target_root)
+    else:
+        with zipfile.ZipFile(dest_path, "r") as zf:
+            for member in zf.infolist():
+                mode_type = (member.external_attr >> 16) & 0o170000
+                if mode_type not in (0, 0o100000, 0o040000):
+                    continue
+                dest = os.path.realpath(os.path.join(target_root, member.filename))
+                if dest.startswith(target_root + os.sep) or dest == target_root:
+                    zf.extract(member, target_root)
+    if os.path.exists(dest_path):
+        os.remove(dest_path)
+""".strip()
+
+_REMOTE_GIT_CHECKOUT_HELPER = r"""
+def _git_checkout_pinned(repo_url, src_repo, pinned_commit, lf):
+    if not os.path.isdir(os.path.join(src_repo, ".git")):
+        os.makedirs(src_repo, exist_ok=True)
+        subprocess.check_call(["git", "init", src_repo], stdout=lf, stderr=lf, shell=False)
+        subprocess.check_call(
+            ["git", "-C", src_repo, "remote", "add", "origin", repo_url],
+            stdout=lf,
+            stderr=lf,
+            shell=False,
+        )
+    cur_head = subprocess.run(
+        ["git", "-C", src_repo, "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    if cur_head.returncode == 0 and cur_head.stdout.strip() == pinned_commit:
+        return
+    subprocess.check_call(
+        ["git", "-C", src_repo, "fetch", "--depth", "1", "origin", pinned_commit],
+        stdout=lf,
+        stderr=lf,
+        shell=False,
+    )
+    fetched_sha = subprocess.check_output(
+        ["git", "-C", src_repo, "rev-parse", "FETCH_HEAD"],
+        text=True,
+        shell=False,
+    ).strip()
+    if fetched_sha != pinned_commit:
+        raise RuntimeError("Git commit verification failed: " + fetched_sha)
+    subprocess.check_call(
+        ["git", "-C", src_repo, "checkout", "--detach", pinned_commit],
+        stdout=lf,
+        stderr=lf,
+        shell=False,
+    )
+""".strip()
+
+_REMOTE_HF_GGUF_DOWNLOAD_HELPER = r"""
+def _resolve_and_download_gguf(cfg, hf_tok, lf):
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+    safe_repo_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["model"])
+    local_dir = os.path.join("/content/models", safe_repo_dir)
+    os.makedirs(local_dir, exist_ok=True)
+    gguf_file = str(cfg.get("gguf_file") or "").strip()
+
+    lora_re = re.compile(cfg["gguf_lora_re"], re.IGNORECASE)
+    legacy_re = re.compile(cfg["gguf_legacy_re"], re.IGNORECASE)
+    shard_re = re.compile(cfg["gguf_shard_re"], re.IGNORECASE)
+
+    if not gguf_file:
+        api = HfApi(token=hf_tok or None)
+        repo_files = [
+            f for f in api.list_repo_files(cfg["model"])
+            if f.lower().endswith(".gguf")
+            and "mmproj" not in os.path.basename(f).lower()
+            and not lora_re.search(f)
+            and not f.startswith(("/", "-"))
+            and ".." not in f
+            and "//" not in f
+        ]
+        if not repo_files:
+            raise RuntimeError("No .gguf files found in HuggingFace repository " + cfg["model"])
+        modern_files = [f for f in repo_files if not legacy_re.match(f)]
+        if modern_files:
+            repo_files = modern_files
+        groups = {}
+        for f in repo_files:
+            sm = shard_re.match(f)
+            if sm:
+                gkey = sm.group("base").lower()
+                sidx = int(sm.group("idx"))
+            else:
+                gkey = f[:-5].lower()
+                sidx = 1
+            groups.setdefault(gkey, []).append((sidx, f))
+        primaries = sorted(sorted(items, key=lambda pair: (pair[0], pair[1]))[0][1] for items in groups.values())
+        chosen = None
+        for pref_tag in cfg["gguf_preferred_order"]:
+            pref_re = re.compile(r"(?:^|[^A-Za-z0-9])" + re.escape(pref_tag) + r"(?:$|[^A-Za-z0-9])", re.IGNORECASE)
+            matches = [f for f in primaries if pref_re.search(f)]
+            if matches:
+                chosen = matches[0]
+                break
+        gguf_file = chosen or primaries[0]
+
+    shard_m = shard_re.match(gguf_file)
+    lf.write("[bootstrap] Downloading GGUF weights from " + cfg["model"] + " (" + gguf_file + ")...\n")
+    lf.flush()
+    if shard_m:
+        pattern = shard_m.group("base") + "-*-of-*.gguf"
+        snapshot_download(
+            repo_id=cfg["model"],
+            allow_patterns=[pattern],
+            local_dir=local_dir,
+            token=hf_tok or None,
+        )
+        local_gguf_path = os.path.realpath(os.path.join(local_dir, gguf_file))
+    else:
+        local_gguf_path = os.path.realpath(
+            hf_hub_download(
+                repo_id=cfg["model"],
+                filename=gguf_file,
+                local_dir=local_dir,
+                token=hf_tok or None,
+            )
+        )
+    if not local_gguf_path.startswith(os.path.realpath(local_dir) + os.sep):
+        raise RuntimeError("Resolved GGUF path escapes model download directory.")
+    return gguf_file, local_gguf_path
+""".strip()
 
 _REMOTE_PID_HELPERS = """
 def _reap_zombies():
@@ -281,11 +477,21 @@ try:
         except Exception:
             pass
 
+    _health_loaded = None
     try:
         with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2) as hr:
             if hr.status == 200:
-                res["vllm_ready"] = True
                 res["vllm_alive"] = True
+                raw_h = hr.read(32768).decode("utf-8", "replace").strip()
+                if raw_h.startswith("{"):
+                    try:
+                        hdata = json.loads(raw_h)
+                        if isinstance(hdata, dict) and "loaded" in hdata:
+                            _health_loaded = bool(hdata.get("loaded"))
+                    except Exception:
+                        pass
+                if _health_loaded is not False:
+                    res["vllm_ready"] = True
     except Exception:
         pass
 
@@ -293,13 +499,15 @@ try:
         with urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=2) as r:
             raw_models = r.read(262144)
             data = json.loads(raw_models.decode("utf-8", "replace"))
-            res["vllm_ready"] = True
             res["vllm_alive"] = True
+            if _health_loaded is not False:
+                res["vllm_ready"] = True
             res["models"] = [m.get("id", "") for m in data.get("data", []) if isinstance(m, dict)]
     except urllib.error.HTTPError as he:
         if he.code in (401, 403):
-            res["vllm_ready"] = True
             res["vllm_alive"] = True
+            if _health_loaded is not False:
+                res["vllm_ready"] = True
     except Exception:
         pass
 
@@ -389,8 +597,12 @@ for entry in os.listdir("/proc"):
             "vllm.entrypoints",
             "sglang.launch_server",
             "llama-server",
+            "serve/server.py",
+            "strata-poly",
+            "strata-vision",
             "/opt/sglang-venv",
             "/opt/vllm-venv",
+            "/opt/polystrata-venv",
         )
     ):
         seen.add(pid)
@@ -895,6 +1107,12 @@ _vllm_key = ""
 
 {_REMOTE_LOG_ROTATE_HELPER}
 
+{_REMOTE_SAFE_ARCHIVE_HELPER}
+
+{_REMOTE_GIT_CHECKOUT_HELPER}
+
+{_REMOTE_HF_GGUF_DOWNLOAD_HELPER}
+
 try:
 {_REMOTE_PREFLIGHT_RESTART}
 
@@ -951,64 +1169,17 @@ try:
                 if chosen_items:
                     shutil.rmtree("/content/llama-bin", ignore_errors=True)
                     os.makedirs("/content/llama-bin", exist_ok=True)
-                    target_root = os.path.realpath("/content/llama-bin")
-                    max_arch_bytes = 768 * 1024 * 1024
                     for idx, (aname, aurl, expected_sha256) in enumerate(chosen_items):
-                        if not str(aurl).startswith("https://github.com/ggml-org/llama.cpp/releases/download/" + pinned_tag + "/"):
-                            raise RuntimeError("Unexpected llama.cpp asset URL: " + str(aurl))
                         arch_path = "/content/llama-bin/release_" + str(idx) + (".tar.gz" if aname.endswith(".tar.gz") else ".zip")
                         lf.write("[bootstrap] Downloading pinned llama.cpp release (" + pinned_tag + "): " + aname + "\\n")
                         lf.flush()
-                        dl_req = urllib.request.Request(
+                        _download_verified_archive(
                             aurl,
-                            headers={{"User-Agent": "llm-colab-studio-bootstrap/1.0"}},
+                            "https://github.com/ggml-org/llama.cpp/releases/download/" + pinned_tag + "/",
+                            expected_sha256,
+                            arch_path,
+                            "/content/llama-bin",
                         )
-                        dl_bytes = 0
-                        hasher = hashlib.sha256()
-                        with urllib.request.urlopen(dl_req, timeout=120) as dl_resp, open(arch_path, "wb") as out_f:
-                            while True:
-                                chunk = dl_resp.read(1024 * 1024)
-                                if not chunk:
-                                    break
-                                dl_bytes += len(chunk)
-                                if dl_bytes > max_arch_bytes:
-                                    raise RuntimeError("Prebuilt llama.cpp archive exceeded 768 MiB cap.")
-                                hasher.update(chunk)
-                                out_f.write(chunk)
-                        actual_sha256 = hasher.hexdigest().lower()
-                        if not hmac.compare_digest(actual_sha256, str(expected_sha256).lower()):
-                            if os.path.exists(arch_path):
-                                os.remove(arch_path)
-                            raise RuntimeError(
-                                "SHA-256 verification failed for " + aname
-                                + " (expected " + str(expected_sha256) + ", got " + actual_sha256 + ")."
-                            )
-                        if arch_path.endswith(".tar.gz"):
-                            with tarfile.open(arch_path, "r:gz") as tf:
-                                for member in tf.getmembers():
-                                    dest = os.path.realpath(os.path.join(target_root, member.name))
-                                    if not (dest.startswith(target_root + os.sep) or dest == target_root):
-                                        continue
-                                    if member.issym():
-                                        if os.path.isabs(member.linkname):
-                                            continue
-                                        link_dest = os.path.realpath(os.path.join(os.path.dirname(dest), member.linkname))
-                                        if not (link_dest.startswith(target_root + os.sep) or link_dest == target_root):
-                                            continue
-                                    elif not (member.isfile() or member.isdir()):
-                                        continue
-                                    tf.extract(member, target_root)
-                        else:
-                            with zipfile.ZipFile(arch_path, "r") as zf:
-                                for member in zf.infolist():
-                                    mode_type = (member.external_attr >> 16) & 0o170000
-                                    if mode_type not in (0, 0o100000, 0o040000):
-                                        continue
-                                    dest = os.path.realpath(os.path.join(target_root, member.filename))
-                                    if dest.startswith(target_root + os.sep) or dest == target_root:
-                                        zf.extract(member, target_root)
-                        if os.path.exists(arch_path):
-                            os.remove(arch_path)
                     llama_bin = _find_llama_server()
                     if llama_bin:
                         test_env = env.copy()
@@ -1028,34 +1199,7 @@ try:
 
             if not installed_prebuilt:
                 src_repo = "/content/llama.cpp"
-                if not os.path.isdir(src_repo + "/.git"):
-                    os.makedirs(src_repo, exist_ok=True)
-                    subprocess.check_call(["git", "init", src_repo], stdout=lf, stderr=lf, shell=False)
-                    subprocess.check_call(
-                        ["git", "-C", src_repo, "remote", "add", "origin", "https://github.com/ggml-org/llama.cpp.git"],
-                        stdout=lf,
-                        stderr=lf,
-                        shell=False,
-                    )
-                subprocess.check_call(
-                    ["git", "-C", src_repo, "fetch", "--depth", "1", "origin", pinned_commit],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                fetched_sha = subprocess.check_output(
-                    ["git", "-C", src_repo, "rev-parse", "FETCH_HEAD"],
-                    text=True,
-                    shell=False,
-                ).strip()
-                if fetched_sha != pinned_commit:
-                    raise RuntimeError("llama.cpp commit verification failed: " + fetched_sha)
-                subprocess.check_call(
-                    ["git", "-C", src_repo, "checkout", "--detach", pinned_commit],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
+                _git_checkout_pinned("https://github.com/ggml-org/llama.cpp.git", src_repo, pinned_commit, lf)
                 subprocess.check_call(
                     [
                         "cmake", "-S", src_repo, "-B", src_repo + "/build",
@@ -1089,78 +1233,8 @@ try:
             )
             subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
 
-    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
-
-    safe_repo_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["model"])
-    local_dir = os.path.join("/content/models", safe_repo_dir)
-    os.makedirs(local_dir, exist_ok=True)
-    gguf_file = str(cfg.get("gguf_file") or "").strip()
-
-    lora_re = re.compile(cfg["gguf_lora_re"], re.IGNORECASE)
-    legacy_re = re.compile(cfg["gguf_legacy_re"], re.IGNORECASE)
-    shard_re = re.compile(cfg["gguf_shard_re"], re.IGNORECASE)
-
-    if not gguf_file:
-        api = HfApi(token=_hf_tok or None)
-        repo_files = [
-            f for f in api.list_repo_files(cfg["model"])
-            if f.lower().endswith(".gguf")
-            and "mmproj" not in os.path.basename(f).lower()
-            and not lora_re.search(f)
-            and not f.startswith(("/", "-"))
-            and ".." not in f
-            and "//" not in f
-        ]
-        if not repo_files:
-            raise RuntimeError("No .gguf files found in HuggingFace repository " + cfg["model"])
-        modern_files = [f for f in repo_files if not legacy_re.match(f)]
-        if modern_files:
-            repo_files = modern_files
-        # Group shards cleanly and pick primary (lowest-index) shard per group
-        groups = {{}}
-        for f in repo_files:
-            sm = shard_re.match(f)
-            if sm:
-                gkey = sm.group("base").lower()
-                sidx = int(sm.group("idx"))
-            else:
-                gkey = f[:-5].lower()
-                sidx = 1
-            groups.setdefault(gkey, []).append((sidx, f))
-        primaries = sorted(sorted(items, key=lambda pair: (pair[0], pair[1]))[0][1] for items in groups.values())
-        chosen = None
-        for pref_tag in cfg["gguf_preferred_order"]:
-            pref_re = re.compile(r"(?:^|[^A-Za-z0-9])" + re.escape(pref_tag) + r"(?:$|[^A-Za-z0-9])", re.IGNORECASE)
-            matches = [f for f in primaries if pref_re.search(f)]
-            if matches:
-                chosen = matches[0]
-                break
-        gguf_file = chosen or primaries[0]
-
-    shard_m = shard_re.match(gguf_file)
     with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Downloading GGUF weights from " + cfg["model"] + " (" + gguf_file + ")...\\n")
-        lf.flush()
-    if shard_m:
-        pattern = shard_m.group("base") + "-*-of-*.gguf"
-        snapshot_download(
-            repo_id=cfg["model"],
-            allow_patterns=[pattern],
-            local_dir=local_dir,
-            token=_hf_tok or None,
-        )
-        local_gguf_path = os.path.realpath(os.path.join(local_dir, gguf_file))
-    else:
-        local_gguf_path = os.path.realpath(
-            hf_hub_download(
-                repo_id=cfg["model"],
-                filename=gguf_file,
-                local_dir=local_dir,
-                token=_hf_tok or None,
-            )
-        )
-    if not local_gguf_path.startswith(os.path.realpath(local_dir) + os.sep):
-        raise RuntimeError("Resolved GGUF path escapes model download directory.")
+        _resolved_gguf_file, local_gguf_path = _resolve_and_download_gguf(cfg, _hf_tok, lf)
 
     safe_cmd = list(cfg["cmd_argv"])
     if safe_cmd and safe_cmd[0] == "llama-server":
@@ -1190,4 +1264,360 @@ finally:
     del cfg, env, cmd, _hf_tok, _vllm_key
     for _k in ("api", "rel_req"):
         globals().pop(_k, None)
+""".strip()
+
+
+def build_remote_polystrata_launch_code(
+    model: str,
+    served_name: str,
+    max_num_seqs: int,
+    cfg: dict[str, Any],
+    hf_token: str = "",
+    vllm_api_key: str = "",
+    force_restart: bool = False,
+    extra_args_override: str | None = None,
+) -> str:
+    raw_extra = extra_args_override if extra_args_override is not None else str(cfg.get("extra_polystrata_args", ""))
+    raw_gguf = str(cfg.get("gguf_file") or "").strip()
+    clean_gguf = validate_gguf_file(raw_gguf) if raw_gguf else ""
+    cmd_argv = build_canonical_launch_argv(
+        engine="polystrata",
+        model=model,
+        served_model_name=served_name,
+        max_model_len=int(cfg["max_model_len"]),
+        max_num_seqs=int(max_num_seqs),
+        extra_args=raw_extra,
+        gguf_file=clean_gguf or None,
+    )
+    clean_model = validate_model_id(model)
+    clean_alias = validate_served_model_name(served_name)
+    payload = json.dumps(
+        {
+            "model": clean_model,
+            "gguf_file": clean_gguf,
+            "served_name": clean_alias,
+            "max_model_len": int(cfg["max_model_len"]),
+            "max_num_seqs": int(max_num_seqs),
+            "cmd_argv": cmd_argv,
+            "hf_token": hf_token,
+            "vllm_api_key": vllm_api_key,
+            "force_restart": force_restart,
+            "polystrata_tag": POLYSTRATA_PINNED_TAG,
+            "polystrata_commit": POLYSTRATA_PINNED_COMMIT,
+            "polystrata_asset": list(POLYSTRATA_PINNED_ASSET),
+            "supported_archs": list(POLYSTRATA_SUPPORTED_ARCHS),
+            "gguf_lora_re": _LORA_REGEX_STR,
+            "gguf_legacy_re": _LEGACY_REGEX_STR,
+            "gguf_shard_re": _SHARD_REGEX_STR,
+            "gguf_preferred_order": list(_GGUF_PREFERRED_ORDER),
+        }
+    )
+    return f"""
+import hashlib, hmac, importlib.util, json, os, pathlib, re, shutil, signal, stat, subprocess, sys, tarfile, time, urllib.request, zipfile
+
+cfg = json.loads({payload!r})
+env = None
+cmd = []
+_hf_tok = ""
+_vllm_key = ""
+
+{_REMOTE_PID_HELPERS}
+
+{_REMOTE_KILL_HELPER}
+
+{_REMOTE_LOG_ROTATE_HELPER}
+
+{_REMOTE_SAFE_ARCHIVE_HELPER}
+
+{_REMOTE_GIT_CHECKOUT_HELPER}
+
+{_REMOTE_HF_GGUF_DOWNLOAD_HELPER}
+
+try:
+{_REMOTE_PREFLIGHT_RESTART}
+
+    _hf_tok = str(cfg.pop("hf_token", "") or "")
+    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
+    env = os.environ.copy()
+    if _hf_tok:
+        env["HF_TOKEN"] = _hf_tok
+    env.pop("STRATA_API_KEY", None)
+    if _vllm_key.strip():
+        env["STRATA_API_KEY"] = _vllm_key.strip()
+
+    venv_py = "/opt/polystrata-venv/bin/python"
+    src_repo = "/content/polystrata-src"
+    bin_root = "/content/polystrata-bin"
+
+    def _find_strata_poly():
+        for candidate in (
+            os.path.join(bin_root, "strata-poly"),
+            os.path.join(src_repo, "build", "bin", "strata-poly"),
+            os.path.join(src_repo, "build", "strata-poly"),
+            shutil.which("strata-poly"),
+        ):
+            if candidate and os.path.isfile(candidate):
+                os.chmod(candidate, os.stat(candidate).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                return candidate
+        for root_dir in (bin_root, os.path.join(src_repo, "build")):
+            if os.path.isdir(root_dir):
+                for dp, _dn, fns in os.walk(root_dir):
+                    if "strata-poly" in fns:
+                        p = os.path.join(dp, "strata-poly")
+                        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                        return p
+        return None
+
+    def _collect_poly_lib_dirs(base_env, strata_bin):
+        dirs = []
+        if strata_bin:
+            dirs.append(os.path.dirname(os.path.realpath(strata_bin)))
+        for root_dir in ("/opt/polystrata-venv", bin_root):
+            if os.path.isdir(root_dir):
+                for dp, _dn, fns in os.walk(root_dir):
+                    if any(".so" in fn for fn in fns) and dp not in dirs:
+                        dirs.append(dp)
+        dirs.append("/usr/local/cuda/lib64")
+        existing = base_env.get("LD_LIBRARY_PATH", "")
+        if existing:
+            dirs.extend(p for p in existing.split(":") if p and p not in dirs)
+        return [p for p in dirs if p and os.path.isdir(p)]
+
+    def _gpu_compute_caps():
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                text=True,
+                timeout=10,
+                shell=False,
+            )
+            caps = []
+            for raw in out.splitlines():
+                txt = raw.strip()
+                if not txt:
+                    continue
+                parts = txt.split(".")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    caps.append(int(parts[0]) * 10 + int(parts[1]))
+            return caps
+        except Exception:
+            return []
+
+    with open("/content/vllm.log", "a") as lf:
+        _git_checkout_pinned(
+            "https://github.com/simplexai-labs/PolyStrata.git",
+            src_repo,
+            str(cfg["polystrata_commit"]),
+            lf,
+        )
+
+        if not os.path.isfile(venv_py):
+            lf.write("[bootstrap] Creating /opt/polystrata-venv and installing PolyStrata runtime dependencies...\\n")
+            lf.flush()
+            if shutil.which("uv"):
+                subprocess.check_call(["uv", "venv", "/opt/polystrata-venv"], stdout=lf, stderr=lf, shell=False)
+                req_file = os.path.join(src_repo, "terminal", "requirements.txt")
+                uv_args = ["uv", "pip", "install", "--python", venv_py]
+                if os.path.isfile(req_file):
+                    uv_args.extend(["-r", req_file])
+                uv_args.extend(["huggingface_hub", "nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"])
+                subprocess.check_call(uv_args, stdout=lf, stderr=lf, shell=False)
+            else:
+                subprocess.check_call([sys.executable, "-m", "venv", "/opt/polystrata-venv"], stdout=lf, stderr=lf, shell=False)
+                req_file = os.path.join(src_repo, "terminal", "requirements.txt")
+                pip_args = [venv_py, "-m", "pip", "install", "-q"]
+                if os.path.isfile(req_file):
+                    pip_args.extend(["-r", req_file])
+                pip_args.extend(["huggingface_hub", "nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"])
+                subprocess.check_call(pip_args, stdout=lf, stderr=lf, shell=False)
+
+        strata_bin = _find_strata_poly()
+        if not strata_bin:
+            pinned_tag = str(cfg["polystrata_tag"])
+            aname, aurl, expected_sha256 = cfg["polystrata_asset"]
+            lf.write("[bootstrap] Installing pinned PolyStrata (" + pinned_tag + ") prebuilt runtime...\\n")
+            lf.flush()
+            installed_prebuilt = False
+            try:
+                shutil.rmtree(bin_root, ignore_errors=True)
+                os.makedirs(bin_root, exist_ok=True)
+                arch_path = os.path.join(bin_root, "release.tar.gz")
+                _download_verified_archive(
+                    aurl,
+                    "https://github.com/simplexai-labs/PolyStrata/releases/download/" + pinned_tag + "/",
+                    expected_sha256,
+                    arch_path,
+                    bin_root,
+                )
+                strata_bin = _find_strata_poly()
+                if strata_bin:
+                    build_json_path = os.path.join(os.path.dirname(os.path.realpath(strata_bin)), "BUILD.json")
+                    caps = _gpu_compute_caps()
+                    if caps and os.path.isfile(build_json_path):
+                        try:
+                            bmeta = json.loads(open(build_json_path, "r", encoding="utf-8").read())
+                            archs = [int(x) for x in (bmeta.get("archs") or [])]
+                            if archs and not all(cc in archs for cc in caps):
+                                raise RuntimeError(
+                                    "Prebuilt strata-poly targets CUDA archs " + str(archs) + ", GPU has " + str(caps)
+                                )
+                        except ValueError:
+                            pass
+                    test_env = env.copy()
+                    lib_dirs = _collect_poly_lib_dirs(test_env, strata_bin)
+                    test_env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+                    chk = subprocess.run([strata_bin, "--help"], env=test_env, capture_output=True, text=True, timeout=20, shell=False)
+                    if chk.returncode != 0:
+                        chk_out = (chk.stdout + "\\n" + chk.stderr).strip()
+                        raise RuntimeError("strata-poly preflight failed: " + chk_out[:220])
+                    installed_prebuilt = True
+            except Exception as exc:
+                lf.write("[bootstrap] Prebuilt strata-poly unusable (" + str(exc) + "); building native CUDA binary from pinned source...\\n")
+                lf.flush()
+                shutil.rmtree(bin_root, ignore_errors=True)
+                strata_bin = None
+
+            if not installed_prebuilt:
+                engine_src = os.path.join(src_repo, "engine")
+                build_dir = os.path.join(src_repo, "build")
+                subprocess.check_call(
+                    [
+                        "cmake",
+                        "-S",
+                        engine_src,
+                        "-B",
+                        build_dir,
+                        "-DSTRATA_ENABLE_CUDA=ON",
+                        "-DSTRATA_BUILD_POLY=ON",
+                        "-DSTRATA_BUILD_TESTS=OFF",
+                        "-DCMAKE_CUDA_ARCHITECTURES=native",
+                    ],
+                    stdout=lf,
+                    stderr=lf,
+                    shell=False,
+                )
+                subprocess.check_call(
+                    ["cmake", "--build", build_dir, "--target", "strata-poly", "-j"],
+                    stdout=lf,
+                    stderr=lf,
+                    shell=False,
+                )
+                strata_bin = _find_strata_poly()
+            if not strata_bin:
+                raise RuntimeError("Failed to install or locate strata-poly binary.")
+
+        if importlib.util.find_spec("huggingface_hub") is None:
+            lf.write("[bootstrap] Installing huggingface_hub into system python for weight download...\\n")
+            lf.flush()
+            installer = (
+                ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
+                if shutil.which("uv")
+                else ["pip", "install", "-qU", "huggingface_hub"]
+            )
+            subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
+
+        _resolved_gguf_file, local_gguf_path = _resolve_and_download_gguf(cfg, _hf_tok, lf)
+
+        tools_dir = os.path.join(src_repo, "terminal", "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from gguf_reader import GGUFFile  # type: ignore
+
+        gguf_arch = str(GGUFFile(pathlib.Path(local_gguf_path)).metadata.get("general.architecture") or "").strip().lower()
+        supported_archs = set(str(x).lower() for x in cfg["supported_archs"])
+        if gguf_arch not in supported_archs:
+            raise RuntimeError(
+                "PolyStrata does not support GGUF architecture '"
+                + (gguf_arch or "unknown")
+                + "' (supported: "
+                + ", ".join(sorted(supported_archs))
+                + "). Switch to llama.cpp for standard GGUF checkpoints."
+            )
+
+        model_key_hash = hashlib.sha256((cfg["model"] + "::" + local_gguf_path).encode("utf-8")).hexdigest()[:12]
+        tok_dir = "/content/polystrata-tok-" + model_key_hash
+        if not os.path.isfile(os.path.join(tok_dir, "vocab.json")):
+            os.makedirs(tok_dir, exist_ok=True)
+            lf.write("[bootstrap] Extracting tokenizer pack from GGUF metadata...\\n")
+            lf.flush()
+            subprocess.check_call(
+                [venv_py, os.path.join(tools_dir, "strata_tokenizer.py"), "--gguf", local_gguf_path, "--out", tok_dir],
+                stdout=lf,
+                stderr=lf,
+                shell=False,
+            )
+
+        raw_argv = list(cfg["cmd_argv"])
+        extra_engine_args = []
+        i = 1
+        while i < len(raw_argv):
+            tok = raw_argv[i]
+            if tok in ("--hf-repo", "--hf-file", "--alias", "--max-context", "--ctx-size", "--parallel", "--batch", "--slots"):
+                i += 2
+                continue
+            extra_engine_args.append(tok)
+            i += 1
+
+        lib_dirs = _collect_poly_lib_dirs(env, strata_bin)
+        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+        os.makedirs("/content/polystrata-run", exist_ok=True)
+        config_path = "/content/strata-active.json"
+        active_cfg = {{
+            "exe": strata_bin,
+            "args": ["--model", local_gguf_path, "--max-context", str(cfg["max_model_len"]), *extra_engine_args],
+            "cwd": "/content/polystrata-run",
+            "tokenizer": tok_dir,
+            "model_name": cfg["served_name"],
+            "display_name": cfg["served_name"],
+            "arch": gguf_arch,
+            "log": "/content/polystrata-engine.log",
+            "lib_dirs": lib_dirs,
+            "parallel": int(cfg["max_num_seqs"]),
+        }}
+        with open(config_path, "w", encoding="utf-8") as cf:
+            json.dump(active_cfg, cf, indent=2)
+
+        serve_py = os.path.join(src_repo, "terminal", "serve", "server.py")
+        cmd = [
+            venv_py,
+            serve_py,
+            "--engine",
+            "strata",
+            "--config",
+            config_path,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8000",
+            "--parallel",
+            str(cfg["max_num_seqs"]),
+        ]
+        lf.write(
+            "[bootstrap] Launching PolyStrata (strata-poly) alias="
+            + cfg["served_name"]
+            + " arch="
+            + gguf_arch
+            + " parallel="
+            + str(cfg["max_num_seqs"])
+            + ": "
+            + " ".join(cmd)
+            + "\\n"
+        )
+        lf.flush()
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
+        open("/content/vllm.pid", "w").write(str(proc.pid))
+        open("/content/engine.pid", "w").write(str(proc.pid))
+        print("LAUNCHED_PID:" + str(proc.pid))
+finally:
+    if isinstance(cfg, dict):
+        cfg.pop("hf_token", None)
+        cfg.pop("vllm_api_key", None)
+    if isinstance(env, dict):
+        env.pop("HF_TOKEN", None)
+        env.pop("STRATA_API_KEY", None)
+        env.pop("VLLM_API_KEY", None)
+    cmd = []
+    _hf_tok = ""
+    _vllm_key = ""
+    del cfg, env, cmd, _hf_tok, _vllm_key
 """.strip()

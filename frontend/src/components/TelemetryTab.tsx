@@ -56,7 +56,9 @@ export function TelemetryTab({
 
   const engineTitle = getEngineDisplay(snapshot.config.engine).short;
   const diskSubtitle =
-    snapshot.config.engine === "llama_cpp"
+    snapshot.config.engine === "polystrata"
+      ? "Cached GGUF weights & PolyStrata runtime"
+      : snapshot.config.engine === "llama_cpp"
       ? "Cached GGUF model weights & llama.cpp binaries"
       : "Cached model weights & CUDA kernels";
   const vramUsedGib = gpu ? (gpu.mem_used_mib / 1024).toFixed(1) : "0.0";

@@ -182,6 +182,7 @@ interface AdvancedCommandEditorBodyProps {
   extraVllmArgs: string;
   extraSglangArgs: string;
   extraLlamaArgs: string;
+  extraPolystrataArgs?: string;
   onUpdateEngineExtraArgs: (targetEngine: EngineId, nextRaw: string) => void;
   flagsRefOpen: boolean;
   onToggleFlagsRef: () => void;
@@ -203,6 +204,7 @@ function AdvancedCommandEditorBody({
   extraVllmArgs,
   extraSglangArgs,
   extraLlamaArgs,
+  extraPolystrataArgs = "",
   onUpdateEngineExtraArgs,
   flagsRefOpen,
   onToggleFlagsRef,
@@ -250,6 +252,21 @@ function AdvancedCommandEditorBody({
         sglangTrustRemote: hasExtraBoolFlag("sglang", extraSglangArgs, "--trust-remote-code"),
       };
     }
+    if (engine === "polystrata") {
+      return {
+        engine: "polystrata" as const,
+        polyKv: getExtraFlagValue("polystrata", extraPolystrataArgs, "--kv"),
+        polyRamExpertsMib: getExtraFlagValue("polystrata", extraPolystrataArgs, "--ram-experts-mib"),
+        polyVramReserveMib: getExtraFlagValue("polystrata", extraPolystrataArgs, "--vram-reserve-mib"),
+        polyThreads: getExtraFlagValue("polystrata", extraPolystrataArgs, "--threads"),
+        polyBasinKv: hasExtraBoolFlag("polystrata", extraPolystrataArgs, "--basinkv"),
+        polyColdLut: hasExtraBoolFlag("polystrata", extraPolystrataArgs, "--cold-lut"),
+        polyNoDraft: hasExtraBoolFlag("polystrata", extraPolystrataArgs, "--no-draft"),
+        polyNoGraphs: hasExtraBoolFlag("polystrata", extraPolystrataArgs, "--no-graphs"),
+        polyNoGpuExperts: hasExtraBoolFlag("polystrata", extraPolystrataArgs, "--no-gpu-experts"),
+        polyLockExperts: hasExtraBoolFlag("polystrata", extraPolystrataArgs, "--lock-experts"),
+      };
+    }
     return {
       engine: "llama_cpp" as const,
       llamaGpuLayers: getExtraFlagValue("llama_cpp", extraLlamaArgs, "--n-gpu-layers") || "999",
@@ -259,7 +276,7 @@ function AdvancedCommandEditorBody({
       llamaReasoningFmt: getExtraFlagValue("llama_cpp", extraLlamaArgs, "--reasoning-format") || "auto",
       llamaJinja: hasExtraBoolFlag("llama_cpp", extraLlamaArgs, "--jinja"),
     };
-  }, [engine, extraVllmArgs, extraSglangArgs, extraLlamaArgs]);
+  }, [engine, extraVllmArgs, extraSglangArgs, extraLlamaArgs, extraPolystrataArgs]);
 
   async function handleCopyCommand() {
     if (!launchCommandText.trim()) return;
@@ -586,6 +603,163 @@ function AdvancedCommandEditorBody({
               />
             </div>
           </div>
+        ) : parsedFlags.engine === "polystrata" ? (
+          <div className="flex flex-col gap-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <FlagSelect
+                id="poly-kv"
+                label="KV Cache Quantization (--kv)"
+                value={parsedFlags.polyKv}
+                emptySentinel={SENTINEL_AUTO}
+                options={[
+                  { value: SENTINEL_AUTO, label: "Auto (Model Default)" },
+                  { value: "f16", label: "f16" },
+                  { value: "q8_0", label: "q8_0" },
+                ]}
+                onChange={(val) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraValueFlag("polystrata", extraPolystrataArgs, "--kv", val)
+                  )
+                }
+              />
+
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="poly-ram-experts">RAM Expert Budget MiB (--ram-experts-mib)</Label>
+                <Input
+                  id="poly-ram-experts"
+                  type="number"
+                  min={-1}
+                  max={524288}
+                  step={512}
+                  placeholder="Auto"
+                  className="font-mono text-xs"
+                  value={parsedFlags.polyRamExpertsMib}
+                  onChange={(e) =>
+                    onUpdateEngineExtraArgs(
+                      "polystrata",
+                      updateExtraValueFlag("polystrata", extraPolystrataArgs, "--ram-experts-mib", e.target.value)
+                    )
+                  }
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="poly-vram-reserve">VRAM Reserve MiB (--vram-reserve-mib)</Label>
+                <Input
+                  id="poly-vram-reserve"
+                  type="number"
+                  min={256}
+                  max={65536}
+                  step={128}
+                  placeholder="Auto"
+                  className="font-mono text-xs"
+                  value={parsedFlags.polyVramReserveMib}
+                  onChange={(e) =>
+                    onUpdateEngineExtraArgs(
+                      "polystrata",
+                      updateExtraValueFlag("polystrata", extraPolystrataArgs, "--vram-reserve-mib", e.target.value)
+                    )
+                  }
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="poly-threads">CPU Threads (--threads)</Label>
+                <Input
+                  id="poly-threads"
+                  type="number"
+                  min={1}
+                  max={128}
+                  step={1}
+                  placeholder="Auto (70%)"
+                  className="font-mono text-xs"
+                  value={parsedFlags.polyThreads}
+                  onChange={(e) =>
+                    onUpdateEngineExtraArgs(
+                      "polystrata",
+                      updateExtraValueFlag("polystrata", extraPolystrataArgs, "--threads", e.target.value)
+                    )
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <FlagSwitchCard
+                id="poly-basinkv"
+                title="Basin KV Compression"
+                flag="--basinkv"
+                checked={parsedFlags.polyBasinKv}
+                onCheckedChange={(checked) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraBoolFlag("polystrata", extraPolystrataArgs, "--basinkv", checked)
+                  )
+                }
+              />
+              <FlagSwitchCard
+                id="poly-cold-lut"
+                title="Cold Expert LUT Cache"
+                flag="--cold-lut"
+                checked={parsedFlags.polyColdLut}
+                onCheckedChange={(checked) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraBoolFlag("polystrata", extraPolystrataArgs, "--cold-lut", checked)
+                  )
+                }
+              />
+              <FlagSwitchCard
+                id="poly-no-draft"
+                title="Disable Speculative Draft"
+                flag="--no-draft"
+                checked={parsedFlags.polyNoDraft}
+                onCheckedChange={(checked) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraBoolFlag("polystrata", extraPolystrataArgs, "--no-draft", checked)
+                  )
+                }
+              />
+              <FlagSwitchCard
+                id="poly-no-graphs"
+                title="Disable CUDA Graphs"
+                flag="--no-graphs"
+                checked={parsedFlags.polyNoGraphs}
+                onCheckedChange={(checked) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraBoolFlag("polystrata", extraPolystrataArgs, "--no-graphs", checked)
+                  )
+                }
+              />
+              <FlagSwitchCard
+                id="poly-no-gpu-experts"
+                title="CPU-Only Routed Experts"
+                flag="--no-gpu-experts"
+                checked={parsedFlags.polyNoGpuExperts}
+                onCheckedChange={(checked) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraBoolFlag("polystrata", extraPolystrataArgs, "--no-gpu-experts", checked)
+                  )
+                }
+              />
+              <FlagSwitchCard
+                id="poly-lock-experts"
+                title="Lock Resident Experts (mlock)"
+                flag="--lock-experts"
+                checked={parsedFlags.polyLockExperts}
+                onCheckedChange={(checked) =>
+                  onUpdateEngineExtraArgs(
+                    "polystrata",
+                    updateExtraBoolFlag("polystrata", extraPolystrataArgs, "--lock-experts", checked)
+                  )
+                }
+              />
+            </div>
+          </div>
         ) : (
           <div className="flex flex-col gap-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -892,6 +1066,7 @@ export function AdvancedCommandEditor({
   extraVllmArgs,
   extraSglangArgs,
   extraLlamaArgs,
+  extraPolystrataArgs = "",
   onUpdateEngineExtraArgs,
   advancedOpen,
   onToggleAdvanced,
@@ -914,6 +1089,7 @@ export function AdvancedCommandEditor({
   extraVllmArgs: string;
   extraSglangArgs: string;
   extraLlamaArgs: string;
+  extraPolystrataArgs?: string;
   onUpdateEngineExtraArgs: (targetEngine: EngineId, nextRaw: string) => void;
   advancedOpen: boolean;
   onToggleAdvanced: () => void;
@@ -981,6 +1157,7 @@ export function AdvancedCommandEditor({
           extraVllmArgs={extraVllmArgs}
           extraSglangArgs={extraSglangArgs}
           extraLlamaArgs={extraLlamaArgs}
+          extraPolystrataArgs={extraPolystrataArgs}
           onUpdateEngineExtraArgs={onUpdateEngineExtraArgs}
           flagsRefOpen={flagsRefOpen}
           onToggleFlagsRef={onToggleFlagsRef}

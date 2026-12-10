@@ -237,9 +237,10 @@ export function OverviewTab({
   }, []);
   const gpuAvail = state.gpu_availability;
   const canLaunch = Boolean(gpuAvail?.can_launch);
+  const isGgufEngine = activeEngine === "llama_cpp" || activeEngine === "polystrata";
   const launchBlockReason =
     gpuAvail?.reason ||
-    (activeEngine === "llama_cpp"
+    (isGgufEngine
       ? "Requires a Google Colab account with eligible GPU access."
       : "Requires a Google Colab account with G4, H100, or A100 GPU access (80GB+ VRAM).");
   const tierMeta = formatTierBadge(
@@ -258,12 +259,12 @@ export function OverviewTab({
   const edition = curatedMatch?.name || config.model.split("/").pop() || config.model;
   const heroTitle = curatedMatch
     ? edition
-    : config.gguf_quant && activeEngine === "llama_cpp"
+    : config.gguf_quant && isGgufEngine
     ? `${edition} · ${config.gguf_quant}`
     : edition;
 
   const precisionText =
-    activeEngine === "llama_cpp"
+    isGgufEngine
       ? config.gguf_quant || config.model_meta?.selected_gguf_quant || "GGUF"
       : config.model_meta?.precision_label || (curatedMatch ? "FP8" : "Custom");
 
