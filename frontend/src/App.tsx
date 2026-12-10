@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sun,
+  Terminal,
   X,
 } from "lucide-react";
 import type { AppSnapshot } from "@/types";
@@ -43,13 +44,17 @@ const TelemetryTab = lazy(() =>
 const ColabSecurityTab = lazy(() =>
   import("@/components/ColabSecurityTab").then((m) => ({ default: m.ColabSecurityTab }))
 );
+const DeveloperTab = lazy(() =>
+  import("@/components/DeveloperTab").then((m) => ({ default: m.DeveloperTab }))
+);
 
-type NavKey = "overview" | "scaling" | "telemetry" | "security";
+type NavKey = "overview" | "scaling" | "telemetry" | "developer" | "security";
 
 const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: typeof LayoutDashboard }> = [
   { key: "overview", label: "Overview", icon: LayoutDashboard },
   { key: "scaling", label: "Model & Scaling", icon: SlidersHorizontal },
   { key: "telemetry", label: "Telemetry & GPU", icon: Activity },
+  { key: "developer", label: "Developer", icon: Terminal },
   { key: "security", label: "Colab & Security", icon: ShieldCheck },
 ];
 
@@ -680,6 +685,19 @@ export default function App() {
                       runAction("ping", async () => {
                         await apiRequest("/api/ping", { method: "POST" });
                         showToast("Triggered GPU telemetry probe.", "info");
+                      })
+                    }
+                    onToast={showToast}
+                  />
+                ) : null}
+
+                {activeNav === "developer" ? (
+                  <DeveloperTab
+                    snapshot={snapshot}
+                    onProbe={() =>
+                      runAction("ping", async () => {
+                        await apiRequest("/api/ping", { method: "POST" });
+                        showToast("Triggered live Colab probe.", "info");
                       })
                     }
                     onToast={showToast}

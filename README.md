@@ -5,7 +5,7 @@
 <h1 align="center">LLM Colab Studio</h1>
 
 <p align="center">
-  Run dedicated open-weight LLMs (<strong>vLLM</strong>, <strong>SGLang</strong>, or <strong>llama.cpp GGUF</strong>) on your own Google Colab GPU with a clean OpenAI-compatible API (<code>qwen3.8-27b</code>) and a simple web dashboard.
+  Run dedicated open-weight LLMs (<strong>vLLM</strong>, <strong>SGLang</strong>, <strong>llama.cpp</strong>, or <strong>PolyStrata</strong>) on your own Google Colab GPU with a clean OpenAI-compatible API (default <code>Qwen/Qwen4-35B-A3B-FP8</code> served as <code>qwen4-35b-a3b</code>) and a simple web dashboard.
 </p>
 
 <p align="center">
@@ -13,20 +13,24 @@
 </p>
 
 <details>
-<summary>More screenshots: Model &amp; Scaling (Dynamic Concurrency Calculator)</summary>
+<summary>More screenshots: Model &amp; Scaling &amp; Developer Console (Live Logs + SSH)</summary>
 <br />
 <p align="center">
   <img src="docs/assets/screenshot-scaling.png" alt="LLM Colab Studio Model and Scaling" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/assets/screenshot-developer.png" alt="LLM Colab Studio Developer Console and SSH Terminal" width="100%" />
 </p>
 </details>
 
 ## What You Get
 
-- **One-Click Cloud GPU Serving:** Launch and manage open-weight models on Google Colab GPUs (`G4`, `H100`, `A100`, `L4`, or `T4`) and expose them locally or on your VPS under a clean model alias like `qwen3.8-27b`.
-- **Custom HuggingFace & GGUF Models:** Switch between vLLM, SGLang, or llama.cpp (GGUF), verify any HuggingFace model with automatic quantization detection and optional host RAM offload, and safely customize launch commands from the dashboard.
+- **One-Click Cloud GPU Serving:** Launch and manage open-weight models on Google Colab GPUs (`G4`, `H100`, `A100`, `L4`, or `T4`) and expose them locally or on your VPS under a clean model alias like `qwen4-35b-a3b`.
+- **Four Inference Engines & Custom Models:** Switch between **vLLM**, **SGLang**, **llama.cpp (GGUF)**, and **PolyStrata (`strata-poly` tiered GPU/RAM GGUF)**. Defaults to the official `Qwen/Qwen4-35B-A3B-FP8`, or enter any HuggingFace Safetensors/GGUF repository with automatic quantization, hybrid linear/sparse MLA KV-cache sizing, and optional host RAM offload.
+- **Developer Console & Live Colab SSH Terminal:** Inspect unfiltered `/content/vllm.log` and `/content/polystrata-engine.log` streams (detached GGUF bootstrap runners stream download, install, and tokenizer steps immediately without locking the notebook kernel), view active Colab processes, cached `/content/models`, backend `colab-cli` traces, and open a pinned interactive OpenSSH console directly to `root@colab-runtime`.
 - **Browser-Based Google Colab Sign-In:** Connect your Google Colab account directly inside the dashboard, with no manual CLI setup needed.
-- **GPU Availability & Region View:** See your Colab account access, which GPUs are available, live Compute Unit usage, and your assigned datacenter region.
-- **Automatic Concurrency Sizing:** Dynamically tunes model concurrency for your GPU's memory so multiple requests run smoothly without out-of-memory crashes.
+- **GPU Availability & Region View:** See your Colab account access, which GPUs are available, live Compute Unit usage & runway, and your assigned datacenter region.
+- **Automatic Concurrency Sizing:** Dynamically tunes model concurrency (`--max-num-seqs` / `--max-running-requests` / `--parallel`) for your GPU's memory so requests run smoothly without out-of-memory crashes.
 - **Cost & Idle Auto-Stop Protection:** Guard your Compute Units with optional idle auto-stop, maximum session duration, and per-session CU spend limits.
 - **Built-In Quick Test Chat:** Send a test prompt and check latency and estimated/measured token speed right inside the dashboard before connecting external apps.
 
@@ -105,7 +109,7 @@ docker compose up -d --build
 1. Open **`http://localhost:8787`** in your browser.
 2. Sign in with **`admin@example.com`** and the password printed above.
 3. Click **Connect Google Colab Account** inside the dashboard and complete the Google sign-in prompt.
-4. Pick a model preset and launch your GPU runtime.
+4. Keep the default **`Qwen/Qwen4-35B-A3B-FP8`** (or enter any custom HuggingFace / GGUF repository in **Model & Scaling** and click **Verify Model**), then launch your GPU runtime.
 
 To stop later, run `docker compose down` (your login and settings stay saved). To completely reset local data, run `docker compose down -v`.
 
@@ -145,18 +149,18 @@ Once your runtime is serving, point any OpenAI-compatible app at your endpoint:
 | Field | Local Default | VPS Example |
 | :--- | :--- | :--- |
 | **Base URL** | `http://localhost:8000/v1` | `https://api.example.com/v1` |
-| **Model** | `qwen3.8-27b` | `qwen3.8-27b` |
+| **Model** | `qwen4-35b-a3b` | `qwen4-35b-a3b` |
 | **API Key** | Your `VLLM_API_KEY` (or `not-required` if unset) | Your `VLLM_API_KEY` |
 
 ### Roo Code / Cursor
 
 1. Choose **OpenAI Compatible** as your provider (or enable custom OpenAI Base URL in Cursor).
-2. Set **Base URL** to `http://localhost:8000/v1`, **Model** to `qwen3.8-27b`, and enter your API key.
+2. Set **Base URL** to `http://localhost:8000/v1`, **Model** to `qwen4-35b-a3b`, and enter your API key.
 
 ### Open WebUI / Continue
 
 1. Add an **OpenAI-Compatible API** connection.
-2. Set **Base URL** to `http://localhost:8000/v1`, enter your API key if set, and select **`qwen3.8-27b`**.
+2. Set **Base URL** to `http://localhost:8000/v1`, enter your API key if set, and select **`qwen4-35b-a3b`**.
 
 ### cURL
 
@@ -165,7 +169,7 @@ curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR_VLLM_API_KEY" \
   -d '{
-    "model": "qwen3.8-27b",
+    "model": "qwen4-35b-a3b",
     "messages": [{"role": "user", "content": "Hello!"}],
     "max_tokens": 128
   }'

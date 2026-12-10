@@ -5,20 +5,26 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+import fcntl
 import inspect
 import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+import pty
 import re
+import signal
+import struct
+import subprocess
+import termios
 import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlparse
 import uuid
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, JSONResponse
 import httpx
 from pydantic import BaseModel
@@ -36,6 +42,7 @@ from backend.auth import (
     current_active_user,
     ensure_initial_admin,
     fastapi_users,
+    get_database_strategy,
     get_user_manager,
     reset_login_account_rate_limits,
     set_client_ip_resolver,
@@ -54,7 +61,9 @@ from backend.db import (
     configure_logging,
     create_db_and_tables,
     engine,
+    get_access_token_db,
     get_recent_audits,
+    get_user_db,
     invalidate_audit_cache,
     logger,
     prune_expired_tokens_and_audits,
@@ -129,6 +138,12 @@ controller: ColabEngineController | None = None
 _config_write_lock: asyncio.Lock | None = None
 _inflight_actions_lock = threading.Lock()
 _inflight_actions: dict[str, Future[Any]] = {}
+_dev_ssh_limiter = SlidingWindowLimiter(max_attempts=10, window_sec=60.0)
+_active_ssh_lock = threading.Lock()
+_active_ssh_count = 0
+_MAX_CONCURRENT_SSH = 2
+_DEV_SSH_IDLE_TIMEOUT_SEC = 1200.0
+_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 
 def _get_config_write_lock() -> asyncio.Lock:
@@ -472,13 +487,16 @@ def _with_security_headers(
         response.headers["X-Request-ID"] = request_id
     if _request_is_https(request):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    ws_scheme = "wss" if _request_is_https(request) else "ws"
+    req_host = (request.headers.get("host") or "").strip() if request is not None else ""
+    connect_src = f"'self' {ws_scheme}://{req_host}" if (req_host and _HOST_HEADER_RE.match(req_host)) else "'self'"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "font-src 'self' data:; "
-        "connect-src 'self'; "
+        f"connect-src {connect_src}; "
         "frame-ancestors 'none'; "
         "base-uri 'self'; "
         "form-action 'self'"
@@ -1295,6 +1313,216 @@ async def api_colab_oauth_disconnect(
         "stopped_sessions": res.get("stopped_sessions", []),
         "forced_with_active_runtimes": bool(res.get("forced_with_active_runtimes", False)),
     }
+
+
+def _ws_origin_allowed(websocket: WebSocket) -> bool:
+    sec_fetch_site = (websocket.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site != "same-origin":
+        return False
+    origin = (websocket.headers.get("origin") or "").strip()
+    if not origin:
+        return False
+    is_https = COOKIE_SECURE or websocket.url.scheme in ("https", "wss")
+    if not is_https and TRUST_PROXY_HEADERS:
+        peer = websocket.client.host if websocket.client else ""
+        if _is_trusted_proxy_ip(peer):
+            xfp = (websocket.headers.get("x-forwarded-proto") or "").strip().lower()
+            hops = [h.strip() for h in xfp.split(",") if h.strip()]
+            if hops and hops[-1] == "https":
+                is_https = True
+    expected_scheme = "https" if is_https else "http"
+    host = (websocket.headers.get("host") or "").strip().lower()
+    expected_origin = f"{expected_scheme}://{host}" if host else ""
+    return _origin_is_allowed(origin, expected_origin)
+
+
+async def _authenticate_ws_superuser(websocket: WebSocket) -> User | None:
+    token = (websocket.cookies.get("llm_studio_session") or "").strip()
+    if not token:
+        return None
+    async with async_session_maker() as session:
+        async for user_db in get_user_db(session):
+            async for token_db in get_access_token_db(session):
+                strategy = get_database_strategy(token_db)
+                user_manager = UserManager(user_db)
+                user = await strategy.read_token(token, user_manager)
+                if user is not None and getattr(user, "is_active", False) and getattr(user, "is_superuser", False):
+                    return user
+                return None
+    return None
+
+
+@app.get("/api/dev/state")
+async def api_dev_state(response: Response, user: User = Depends(current_superuser)):
+    _ = user
+    response.headers["Cache-Control"] = "no-store"
+    ctrl = get_controller()
+    return await asyncio.to_thread(ctrl.get_dev_snapshot)
+
+
+@app.websocket("/api/dev/ssh")
+async def api_dev_ssh(websocket: WebSocket):
+    global _active_ssh_count
+    if not _ws_origin_allowed(websocket):
+        await websocket.close(code=4403, reason="Cross-origin WebSocket blocked")
+        return
+    user = await _authenticate_ws_superuser(websocket)
+    if user is None:
+        await websocket.close(code=4401, reason="Unauthorized")
+        return
+    peer_ip = websocket.client.host if websocket.client else "unknown"
+    if not _dev_ssh_limiter.allow(f"{user.id}:{peer_ip}"):
+        await websocket.close(code=4429, reason="Too many SSH terminal sessions")
+        return
+
+    with _active_ssh_lock:
+        if _active_ssh_count >= _MAX_CONCURRENT_SSH:
+            await websocket.close(code=4429, reason="Maximum concurrent SSH sessions reached")
+            return
+        _active_ssh_count += 1
+
+    proc: subprocess.Popen[bytes] | None = None
+    master_fd: int | None = None
+    sess_name = ""
+    await websocket.accept()
+    try:
+        ctrl = get_controller()
+        await websocket.send_text(json.dumps({"type": "status", "status": "connecting", "detail": "Preparing pinned SSH session to Colab runtime..."}))
+        try:
+            ssh_cmd, ssh_env, sess_name = await asyncio.to_thread(ctrl.build_interactive_ssh_command)
+        except Exception as exc:
+            await websocket.send_text(json.dumps({"type": "error", "detail": ctrl._scrub_secrets(str(exc))}))
+            await websocket.close(code=1011)
+            return
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            winsize = struct.pack("HHHH", 28, 110, 0, 0)
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+            proc = subprocess.Popen(
+                ssh_cmd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=ssh_env,
+                start_new_session=True,
+                close_fds=True,
+                shell=False,
+            )
+        finally:
+            os.close(slave_fd)
+
+        await _audit(user.email, "dev_ssh_open", f"session={sess_name} ip={peer_ip}")
+        await websocket.send_text(json.dumps({"type": "status", "status": "connected", "session": sess_name}))
+
+        loop = asyncio.get_running_loop()
+        read_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
+        fd_ref = master_fd
+
+        def _on_pty_readable() -> None:
+            try:
+                chunk = os.read(fd_ref, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                with suppress(Exception):
+                    loop.remove_reader(fd_ref)
+                with suppress(asyncio.QueueFull):
+                    read_queue.put_nowait(None)
+                return
+            if read_queue.full():
+                with suppress(asyncio.QueueEmpty):
+                    read_queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                read_queue.put_nowait(chunk)
+
+        loop.add_reader(fd_ref, _on_pty_readable)
+
+        async def _pump_stdout() -> None:
+            try:
+                while True:
+                    chunk = await read_queue.get()
+                    if chunk is None:
+                        break
+                    text = ctrl._scrub_secrets(chunk.decode("utf-8", errors="replace"))
+                    if text:
+                        await websocket.send_text(json.dumps({"type": "output", "data": text}))
+            finally:
+                with suppress(Exception):
+                    loop.remove_reader(fd_ref)
+
+        async def _pump_stdin() -> None:
+            while True:
+                raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=_DEV_SSH_IDLE_TIMEOUT_SEC)
+                if len(raw_msg) > 16384:
+                    continue
+                try:
+                    msg = json.loads(raw_msg)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = msg.get("type")
+                if mtype == "input":
+                    data = str(msg.get("data") or "")[:8192]
+                    if data and master_fd is not None:
+                        encoded = data.encode("utf-8", errors="ignore")
+                        await asyncio.to_thread(os.write, master_fd, encoded)
+                elif mtype == "resize" and master_fd is not None:
+                    try:
+                        cols = max(20, min(300, int(msg.get("cols") or 110)))
+                        rows = max(5, min(120, int(msg.get("rows") or 28)))
+                        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                    except (TypeError, ValueError, OSError):
+                        pass
+
+        out_task = asyncio.create_task(_pump_stdout())
+        in_task = asyncio.create_task(_pump_stdin())
+        done, pending = await asyncio.wait({out_task, in_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        for task in done:
+            exc = task.exception()
+            if isinstance(exc, asyncio.TimeoutError):
+                with suppress(Exception):
+                    await websocket.send_text(json.dumps({"type": "status", "status": "disconnected", "detail": "SSH console closed after 20m inactivity."}))
+            elif exc is not None and not isinstance(exc, (WebSocketDisconnect, RuntimeError)):
+                logger.warning("Dev SSH stream error", extra={"error": str(exc)})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if master_fd is not None:
+            with suppress(Exception):
+                asyncio.get_running_loop().remove_reader(master_fd)
+            with suppress(OSError):
+                os.close(master_fd)
+        if proc is not None:
+            if proc.poll() is None:
+                with suppress(OSError):
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != os.getpgid(os.getpid()):
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                try:
+                    await asyncio.to_thread(proc.wait, 2.0)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    with suppress(Exception):
+                        await asyncio.to_thread(proc.wait, 1.0)
+            else:
+                with suppress(Exception):
+                    await asyncio.to_thread(proc.wait, 1.0)
+        with _active_ssh_lock:
+            _active_ssh_count = max(0, _active_ssh_count - 1)
+        if sess_name:
+            with suppress(Exception):
+                await _audit(user.email, "dev_ssh_close", f"session={sess_name} ip={peer_ip}")
+        with suppress(Exception):
+            await websocket.close()
 
 
 @app.get("/{full_path:path}")

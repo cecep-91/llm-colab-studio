@@ -328,6 +328,7 @@ class ColabEngineController:
         self._last_active_ts: float | None = None
         self._consecutive_deploy_failures: int = 0
         self._deploy_pending_readiness: bool = False
+        self._dev_cli_trace: deque[dict[str, Any]] = deque(maxlen=60)
         self.reload_env(quiet=True)
         self._recompute_concurrency()
 
@@ -1352,9 +1353,13 @@ class ColabEngineController:
         if colab_auth in ("oauth2", "adc"):
             full_cmd.append(f"--auth={colab_auth}")
         full_cmd.extend(args)
+        t0 = time.monotonic()
+        trace_rc: int | None = None
+        trace_status = "error"
+        trace_detail = ""
         try:
             if stdin_text is not None:
-                return subprocess.run(
+                cp = subprocess.run(
                     full_cmd,
                     input=stdin_text,
                     text=True,
@@ -1362,25 +1367,53 @@ class ColabEngineController:
                     timeout=timeout + 15,
                     env=env,
                 )
-            return subprocess.run(
-                full_cmd,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                capture_output=True,
-                timeout=timeout + 15,
-                env=env,
-            )
+            else:
+                cp = subprocess.run(
+                    full_cmd,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout + 15,
+                    env=env,
+                )
+            trace_rc = int(cp.returncode)
+            trace_status = "ok" if cp.returncode == 0 else "error"
+            raw_out = strip_ansi((cp.stderr or "") if cp.returncode != 0 else (cp.stdout or ""))
+            first_line = next((ln.strip() for ln in raw_out.splitlines() if ln.strip()), "")
+            if first_line.startswith("COLAB_PROBE_JSON:"):
+                first_line = "probe telemetry ok"
+            trace_detail = self._scrub_secrets(first_line)[:220]
+            return cp
         except subprocess.TimeoutExpired:
+            trace_rc = 124
+            trace_status = "timeout"
+            trace_detail = f"timed out after {timeout}s"
             if raise_on_timeout:
                 raise
             cmd_label = args[0] if args else "colab"
             self.log(f"colab {cmd_label} timed out after {timeout}s.", "warn")
             return subprocess.CompletedProcess(full_cmd, 124, "", f"colab {cmd_label} timed out after {timeout}s")
         except OSError as exc:
+            trace_rc = 127
+            trace_status = "error"
+            trace_detail = self._scrub_secrets(str(exc))[:220]
             cmd_label = args[0] if args else "colab"
             self.log(f"colab {cmd_label} execution error: {exc}", "warn")
             return subprocess.CompletedProcess(full_cmd, 127, "", str(exc))
         finally:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            safe_args = " ".join(str(a) for a in args)[:180]
+            entry = {
+                "ts": int(time.time()),
+                "time": time.strftime("%H:%M:%S"),
+                "cmd": f"colab {safe_args}".strip(),
+                "returncode": trace_rc,
+                "duration_ms": dur_ms,
+                "status": trace_status,
+                "detail": trace_detail,
+            }
+            with self.lock:
+                self._dev_cli_trace.appendleft(entry)
             if args and args[0] == "exec":
                 with contextlib.suppress(Exception):
                     self._scrub_colab_cli_history()
@@ -2565,6 +2598,14 @@ class ColabEngineController:
 
                 if "log_tail" in data:
                     data["log_tail"] = self._scrub_secrets(str(data.get("log_tail") or ""))
+                if "engine_log_tail" in data:
+                    data["engine_log_tail"] = self._scrub_secrets(str(data.get("engine_log_tail") or ""))
+                if "vllm_cmdline" in data and data["vllm_cmdline"]:
+                    data["vllm_cmdline"] = self._scrub_secrets(str(data.get("vllm_cmdline") or ""))
+                if isinstance(data.get("active_processes"), list):
+                    for proc_item in data["active_processes"]:
+                        if isinstance(proc_item, dict) and proc_item.get("cmd"):
+                            proc_item["cmd"] = self._scrub_secrets(str(proc_item["cmd"]))
                 if "gpu_error" in data and data["gpu_error"]:
                     data["gpu_error"] = self._scrub_secrets(str(data["gpu_error"]))
                 if data.get("vllm_ready") and not data.get("models"):
@@ -2836,6 +2877,91 @@ class ColabEngineController:
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                     proc.wait(timeout=1)
         self._refresh_tunnel_status()
+
+    def build_interactive_ssh_command(self) -> tuple[list[str], dict[str, str], str]:
+        """Build a hardened OpenSSH PTY argv targeting only the active Colab runtime."""
+        with self.lock:
+            sess = str(self.config["session_name"])
+            colab_auth = self.env_vars.get("COLAB_AUTH", "")
+            sessions = list(self.state.get("sessions") or [])
+            active = next((s for s in sessions if s.get("name") == sess), None)
+        if active is None:
+            raise RuntimeError(f"No active Colab session named '{sess}' is running.")
+        key_path = self._ensure_tunnel_key()
+        kh_path, host_key_pinned = self._fetch_and_pin_ssh_host_key(sess)
+        strict_opt = "StrictHostKeyChecking=yes" if host_key_pinned else "StrictHostKeyChecking=accept-new"
+        auth_part = f" --auth={shlex.quote(colab_auth)}" if colab_auth in ("oauth2", "adc") else ""
+        proxy_cmd = (
+            f"{shlex.quote(self.colab_bin)}{auth_part} ssh --proxy-mode "
+            f"-s {shlex.quote(sess)} -i {shlex.quote(str(key_path))}"
+        )
+        ssh_cmd = [
+            "ssh",
+            "-tt",
+            "-o", f"ProxyCommand={proxy_cmd}",
+            "-o", "BatchMode=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "PermitLocalCommand=no",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=20",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "IdentitiesOnly=yes",
+            "-o", strict_opt,
+            "-o", f"UserKnownHostsFile={kh_path}",
+            "-o", "LogLevel=ERROR",
+            "-i", str(key_path),
+            "root@colab-runtime",
+        ]
+        ssh_env = self._build_subprocess_env({"TERM": "xterm-256color"})
+        return ssh_cmd, ssh_env, sess
+
+    def get_dev_snapshot(self) -> dict[str, Any]:
+        """Return scrubbed developer diagnostics, full log tails, processes, and Colab CLI traces."""
+        launch_preview = self.get_launch_command_preview()
+        with self.lock:
+            cfg = dict(self.config)
+            sess_name = str(cfg.get("session_name") or "")
+            sessions = [dict(s) for s in (self.state.get("sessions") or []) if isinstance(s, dict)]
+            active_sess = next((s for s in sessions if s.get("name") == sess_name), sessions[0] if sessions else None)
+            remote = dict(self.state.get("remote") or {})
+            tunnel = dict(self.state.get("tunnel") or {})
+            keepalive = dict(self.state.get("keepalive") or {})
+            events = list(self.state.get("events") or [])[:60]
+            cli_trace = list(self._dev_cli_trace)
+            phase = str(self.state.get("phase") or "standby")
+            last_error = self.state.get("last_error")
+            consec_failures = int(self._consecutive_deploy_failures)
+        return {
+            "ts": int(time.time()),
+            "phase": phase,
+            "engine": normalize_engine(str(cfg.get("engine") or "vllm")),
+            "model": str(cfg.get("model") or ""),
+            "gguf_file": str(cfg.get("gguf_file") or ""),
+            "served_model_name": str(cfg.get("served_model_name") or ""),
+            "session_name": sess_name,
+            "session": active_sess,
+            "tunnel": tunnel,
+            "keepalive": keepalive,
+            "last_error": last_error,
+            "consecutive_deploy_failures": consec_failures,
+            "launch_command": launch_preview,
+            "gpu": remote.get("gpu"),
+            "vm": remote.get("vm") or {},
+            "vllm_alive": bool(remote.get("vllm_alive")),
+            "vllm_ready": bool(remote.get("vllm_ready")),
+            "vllm_pid": remote.get("vllm_pid"),
+            "vllm_cmdline": str(remote.get("vllm_cmdline") or ""),
+            "models": list(remote.get("models") or []),
+            "heartbeat_ts": remote.get("heartbeat_ts"),
+            "log_tail": str(remote.get("log_tail") or ""),
+            "log_size_bytes": int(remote.get("log_size_bytes") or 0),
+            "engine_log_tail": str(remote.get("engine_log_tail") or ""),
+            "engine_log_size_bytes": int(remote.get("engine_log_size_bytes") or 0),
+            "active_processes": list(remote.get("active_processes") or []),
+            "workspace": remote.get("workspace") or {"entries": [], "models": [], "venvs": {}},
+            "events": events,
+            "cli_trace": cli_trace,
+        }
 
     def start_tunnel(self) -> None:
         with self.tunnel_lock:
@@ -3198,7 +3324,7 @@ class ColabEngineController:
                 force_restart=force_restart,
                 extra_args_override=eff_extra,
             )
-            exec_timeout = 900
+            exec_timeout = 90
         elif engine == "polystrata":
             code = build_remote_polystrata_launch_code(
                 cfg["model"],
@@ -3210,7 +3336,7 @@ class ColabEngineController:
                 force_restart=force_restart,
                 extra_args_override=eff_extra,
             )
-            exec_timeout = 900
+            exec_timeout = 90
         elif engine == "sglang":
             code = build_remote_sglang_launch_code(
                 cfg["model"],
@@ -3542,17 +3668,20 @@ class ColabEngineController:
             with self.lock:
                 ping_on = bool(self.config["auto_ping_enabled"])
                 ping_interval = int(self.config["auto_ping_interval_sec"])
+                cur_phase = str(self.state.get("phase") or "")
+                loading_active = cur_phase in ("bootstrapping_vllm", "loading_model")
+                effective_ping_interval = 10 if loading_active else ping_interval
                 sess_name = str(self.config["session_name"])
                 has_active_target = any(s.get("name") == sess_name for s in self.state["sessions"])
 
             try:
                 if now >= next_status_ts:
-                    self.refresh_colab_status(include_probe=has_active_target and ping_on)
-                    next_status_ts = time.time() + min(30, max(15, ping_interval))
-                    next_ping_ts = time.time() + ping_interval
-                elif has_active_target and ping_on and now >= next_ping_ts:
+                    self.refresh_colab_status(include_probe=has_active_target and (ping_on or loading_active))
+                    next_status_ts = time.time() + (15 if loading_active else min(30, max(15, ping_interval)))
+                    next_ping_ts = time.time() + effective_ping_interval
+                elif has_active_target and (ping_on or loading_active) and now >= next_ping_ts:
                     self._probe_and_keepalive(sess_name)
-                    next_ping_ts = time.time() + ping_interval
+                    next_ping_ts = time.time() + effective_ping_interval
 
                 # Re-read state under lock after blocking status/probe calls
                 with self.lock:

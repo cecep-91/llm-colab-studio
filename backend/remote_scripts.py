@@ -474,6 +474,11 @@ try:
             if _pid_alive(pid):
                 res["vllm_alive"] = True
                 res["vllm_pid"] = pid
+                try:
+                    raw_cl = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "replace").strip()
+                    res["vllm_cmdline"] = raw_cl[:500]
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -515,8 +520,117 @@ try:
         with open("/content/vllm.log", "rb") as f:
             f.seek(0, os.SEEK_END)
             sz = f.tell()
-            f.seek(max(0, sz - 6000))
+            res["log_size_bytes"] = sz
+            f.seek(max(0, sz - 24000))
             res["log_tail"] = f.read().decode("utf-8", "replace")
+
+    if os.path.exists("/content/polystrata-engine.log"):
+        with open("/content/polystrata-engine.log", "rb") as ef:
+            ef.seek(0, os.SEEK_END)
+            esz = ef.tell()
+            res["engine_log_size_bytes"] = esz
+            ef.seek(max(0, esz - 12000))
+            res["engine_log_tail"] = ef.read().decode("utf-8", "replace")
+
+    try:
+        ps_lines = subprocess.check_output(
+            ["ps", "-eo", "pid,pcpu,rss,etime,args", "--no-headers"],
+            text=True,
+            timeout=5,
+        ).splitlines()
+        proc_needles = (
+            "llama-server",
+            "llama-bootstrap",
+            "polystrata-bootstrap",
+            "strata-poly",
+            "strata-vision",
+            "serve/server.py",
+            "strata_tokenizer",
+            "vllm serve",
+            "vllm.entrypoints",
+            "sglang.launch_server",
+            "/opt/vllm-venv",
+            "/opt/sglang-venv",
+            "/opt/polystrata-venv",
+            "cmake",
+            "nvcc",
+            "cc1plus",
+            "ninja",
+            "git ",
+            "git-remote-https",
+            "uv ",
+            "pip ",
+            "huggingface",
+        )
+        procs = []
+        my_pid = os.getpid()
+        for raw_ln in ps_lines:
+            parts = raw_ln.strip().split(None, 4)
+            if len(parts) < 5 or not parts[0].isdigit():
+                continue
+            ppid = int(parts[0])
+            if ppid == my_pid:
+                continue
+            pcmd = parts[4].strip()
+            if any(n in pcmd for n in proc_needles):
+                try:
+                    cpu_val = round(float(parts[1]), 1)
+                except Exception:
+                    cpu_val = 0.0
+                try:
+                    rss_mib = round(int(parts[2]) / 1024.0, 1)
+                except Exception:
+                    rss_mib = 0.0
+                procs.append({
+                    "pid": ppid,
+                    "cpu_pct": cpu_val,
+                    "rss_mib": rss_mib,
+                    "elapsed": parts[3],
+                    "cmd": pcmd[:260],
+                })
+                if len(procs) >= 20:
+                    break
+        res["active_processes"] = procs
+    except Exception:
+        pass
+
+    try:
+        entries = []
+        if os.path.isdir("/content"):
+            for name in sorted(os.listdir("/content"))[:40]:
+                full = os.path.join("/content", name)
+                is_dir = os.path.isdir(full)
+                size_mib = None
+                if not is_dir:
+                    try:
+                        size_mib = round(os.path.getsize(full) / 1048576.0, 2)
+                    except Exception:
+                        size_mib = None
+                entries.append({"name": name, "type": "dir" if is_dir else "file", "size_mib": size_mib})
+        models_dirs = []
+        if os.path.isdir("/content/models"):
+            for mname in sorted(os.listdir("/content/models"))[:20]:
+                mfull = os.path.join("/content/models", mname)
+                total_b = 0
+                if os.path.isdir(mfull):
+                    for dp, _dn, fns in os.walk(mfull):
+                        for fn in fns:
+                            try:
+                                total_b += os.path.getsize(os.path.join(dp, fn))
+                            except Exception:
+                                pass
+                models_dirs.append({"name": mname, "size_gib": round(total_b / 1073741824.0, 2)})
+        res["workspace"] = {
+            "entries": entries,
+            "models": models_dirs,
+            "venvs": {
+                "vllm": os.path.isfile("/opt/vllm-venv/bin/python"),
+                "sglang": os.path.isfile("/opt/sglang-venv/bin/python"),
+                "polystrata": os.path.isfile("/opt/polystrata-venv/bin/python"),
+            },
+        }
+    except Exception:
+        pass
 
     print("COLAB_PROBE_JSON:" + json.dumps(res))
 except Exception as outer_exc:
@@ -597,6 +711,8 @@ for entry in os.listdir("/proc"):
             "vllm.entrypoints",
             "sglang.launch_server",
             "llama-server",
+            ".llama-bootstrap.py",
+            ".polystrata-bootstrap.py",
             "serve/server.py",
             "strata-poly",
             "strata-vision",
@@ -1042,6 +1158,573 @@ finally:
         globals().pop(_k, None)
 """.strip()
 
+def _build_detached_launcher_code(
+    *,
+    payload: str,
+    api_key_env_var: str,
+    require_nonempty_api_key: bool,
+    runner_path: str,
+    cfg_path: str,
+    engine_label: str,
+    runner_code: str,
+) -> str:
+    """Wrap a standalone bootstrap runner so ``colab exec`` detaches and returns in <1s.
+
+    Secrets (``hf_token`` and ``vllm_api_key``) are popped out of ``cfg`` into the
+    child subprocess environment only and are never written to ``cfg_path`` or
+    ``runner_path`` on disk.
+    """
+    if '"""' in runner_code:
+        raise ValueError("Detached runner source must not contain triple double-quotes.")
+    if require_nonempty_api_key:
+        key_setup = (
+            f'    env.pop("{api_key_env_var}", None)\n'
+            f'    if _vllm_key.strip():\n'
+            f'        env["{api_key_env_var}"] = _vllm_key.strip()'
+        )
+    else:
+        key_setup = (
+            f'    if _vllm_key:\n'
+            f'        env["{api_key_env_var}"] = _vllm_key'
+        )
+    return (
+        "import json, os, signal, subprocess, sys, time\n\n"
+        f"cfg = json.loads({payload!r})\n"
+        "env = None\n"
+        "cmd = []\n"
+        '_hf_tok = ""\n'
+        '_vllm_key = ""\n\n'
+        f"{_REMOTE_PID_HELPERS}\n\n"
+        f"{_REMOTE_KILL_HELPER}\n\n"
+        f"{_REMOTE_LOG_ROTATE_HELPER}\n\n"
+        f'_RUNNER_CODE = r"""\n{runner_code}\n"""\n\n'
+        "try:\n"
+        f"{_REMOTE_PREFLIGHT_RESTART}\n\n"
+        '    _hf_tok = str(cfg.pop("hf_token", "") or "")\n'
+        '    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")\n'
+        "    env = os.environ.copy()\n"
+        '    env["PYTHONUNBUFFERED"] = "1"\n'
+        "    if _hf_tok:\n"
+        '        env["HF_TOKEN"] = _hf_tok\n'
+        f"{key_setup}\n\n"
+        f"    cfg_path = {cfg_path!r}\n"
+        f"    runner_path = {runner_path!r}\n"
+        "    tmp_cfg = cfg_path + '.tmp'\n"
+        "    fd_cfg = os.open(tmp_cfg, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        '    with os.fdopen(fd_cfg, "w", encoding="utf-8") as cf:\n'
+        "        json.dump(cfg, cf)\n"
+        "    os.replace(tmp_cfg, cfg_path)\n\n"
+        "    tmp_run = runner_path + '.tmp'\n"
+        "    fd_run = os.open(tmp_run, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)\n"
+        '    with os.fdopen(fd_run, "w", encoding="utf-8") as rf:\n'
+        "        rf.write(_RUNNER_CODE)\n"
+        "    os.replace(tmp_run, runner_path)\n\n"
+        "    cmd = [sys.executable, runner_path, cfg_path]\n"
+        '    with open("/content/vllm.log", "a", encoding="utf-8") as lf:\n'
+        f'        lf.write("[bootstrap] Spawned detached {engine_label} runner; streaming live progress below...\\n")\n'
+        "        lf.flush()\n"
+        '        proc = subprocess.Popen(cmd, cwd="/content", stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)\n'
+        '        open("/content/vllm.pid", "w", encoding="utf-8").write(str(proc.pid))\n'
+        '        open("/content/engine.pid", "w", encoding="utf-8").write(str(proc.pid))\n'
+        '        print("LAUNCHED_PID:" + str(proc.pid))\n'
+        "finally:\n"
+        "    if isinstance(cfg, dict):\n"
+        '        cfg.pop("hf_token", None)\n'
+        '        cfg.pop("vllm_api_key", None)\n'
+        "    if isinstance(env, dict):\n"
+        '        env.pop("HF_TOKEN", None)\n'
+        f'        env.pop("{api_key_env_var}", None)\n'
+        '        env.pop("VLLM_API_KEY", None)\n'
+        "    cmd = []\n"
+        '    _hf_tok = ""\n'
+        '    _vllm_key = ""\n'
+        "    del cfg, env, cmd, _hf_tok, _vllm_key\n"
+    ).strip()
+
+
+def _build_llama_bootstrap_runner() -> str:
+    body = r"""
+import hashlib, hmac, importlib.util, json, os, re, shutil, stat, subprocess, sys, tarfile, traceback, urllib.request, zipfile
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
+
+__HELPERS__
+
+def _clear_own_pidfiles():
+    me = str(os.getpid())
+    for pf in ("/content/vllm.pid", "/content/engine.pid"):
+        try:
+            if os.path.exists(pf) and open(pf, "r", encoding="utf-8").read().strip() == me:
+                os.remove(pf)
+        except Exception:
+            pass
+
+def _find_llama_server():
+    for candidate in (
+        shutil.which("llama-server"),
+        "/content/llama-bin/llama-server",
+        "/content/llama.cpp/build/bin/llama-server",
+        "/usr/local/bin/llama-server",
+    ):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    for root_dir in ("/content/llama-bin", "/content/llama.cpp/build"):
+        if os.path.isdir(root_dir):
+            for dp, _dn, fns in os.walk(root_dir):
+                if "llama-server" in fns:
+                    p = os.path.join(dp, "llama-server")
+                    os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    return p
+    return None
+
+def _collect_llama_ld_path(base_env, srv_bin):
+    dirs = []
+    if srv_bin:
+        dirs.append(os.path.dirname(os.path.realpath(srv_bin)))
+    if os.path.isdir("/content/llama-bin"):
+        for dp, _dn, fns in os.walk("/content/llama-bin"):
+            if any(".so" in fn for fn in fns) and dp not in dirs:
+                dirs.append(dp)
+    dirs.append("/usr/local/cuda/lib64")
+    existing = base_env.get("LD_LIBRARY_PATH", "")
+    if existing:
+        dirs.append(existing)
+    return ":".join(p for p in dirs if p)
+
+def main():
+    lf = sys.stdout
+    cfg = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+    env = os.environ.copy()
+    hf_tok = str(env.get("HF_TOKEN") or "")
+
+    llama_bin = _find_llama_server()
+    if not llama_bin:
+        pinned_tag = str(cfg["llama_tag"])
+        pinned_commit = str(cfg["llama_commit"])
+        lf.write("[bootstrap] Installing pinned llama-server (llama.cpp " + pinned_tag + ") on Colab runtime...\n")
+        lf.flush()
+        installed_prebuilt = False
+        try:
+            chosen_items = list(cfg["llama_assets"])
+            if chosen_items:
+                shutil.rmtree("/content/llama-bin", ignore_errors=True)
+                os.makedirs("/content/llama-bin", exist_ok=True)
+                for idx, (aname, aurl, expected_sha256) in enumerate(chosen_items):
+                    arch_path = "/content/llama-bin/release_" + str(idx) + (".tar.gz" if aname.endswith(".tar.gz") else ".zip")
+                    lf.write("[bootstrap] Downloading pinned llama.cpp release (" + pinned_tag + "): " + aname + "\n")
+                    lf.flush()
+                    _download_verified_archive(
+                        aurl,
+                        "https://github.com/ggml-org/llama.cpp/releases/download/" + pinned_tag + "/",
+                        expected_sha256,
+                        arch_path,
+                        "/content/llama-bin",
+                    )
+                llama_bin = _find_llama_server()
+                if llama_bin:
+                    test_env = env.copy()
+                    test_env["LD_LIBRARY_PATH"] = _collect_llama_ld_path(test_env, llama_bin)
+                    chk = subprocess.run([llama_bin, "--list-devices"], env=test_env, capture_output=True, text=True, timeout=20, shell=False)
+                    chk_out = (chk.stdout + "\n" + chk.stderr).strip()
+                    if chk.returncode != 0 or "cuda" not in chk_out.lower():
+                        lf.write("[bootstrap] Prebuilt llama-server CUDA check failed (" + chk_out[:200] + "); falling back to pinned CUDA source build...\n")
+                        lf.flush()
+                        shutil.rmtree("/content/llama-bin", ignore_errors=True)
+                        llama_bin = None
+                installed_prebuilt = bool(llama_bin)
+        except Exception as exc:
+            lf.write("[bootstrap] Prebuilt llama-server download/verify failed (" + str(exc) + "); building pinned CUDA binary...\n")
+            lf.flush()
+            shutil.rmtree("/content/llama-bin", ignore_errors=True)
+
+        if not installed_prebuilt:
+            src_repo = "/content/llama.cpp"
+            lf.write("[bootstrap] Cloning ggml-org/llama.cpp commit " + pinned_commit[:12] + "...\n")
+            lf.flush()
+            _git_checkout_pinned("https://github.com/ggml-org/llama.cpp.git", src_repo, pinned_commit, lf)
+            lf.write("[bootstrap] Compiling llama-server with CUDA (native arch)...\n")
+            lf.flush()
+            subprocess.check_call(
+                [
+                    "cmake", "-S", src_repo, "-B", src_repo + "/build",
+                    "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native",
+                    "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_CURL=OFF",
+                ],
+                stdout=lf,
+                stderr=lf,
+                shell=False,
+            )
+            subprocess.check_call(
+                ["cmake", "--build", src_repo + "/build", "--target", "llama-server", "-j"],
+                stdout=lf,
+                stderr=lf,
+                shell=False,
+            )
+            llama_bin = _find_llama_server()
+        if not llama_bin:
+            raise RuntimeError("Failed to install or locate llama-server binary.")
+    else:
+        lf.write("[bootstrap] Reusing cached llama-server at " + llama_bin + "\n")
+        lf.flush()
+
+    env["LD_LIBRARY_PATH"] = _collect_llama_ld_path(env, llama_bin)
+
+    if importlib.util.find_spec("huggingface_hub") is None:
+        lf.write("[bootstrap] Installing huggingface_hub...\n")
+        lf.flush()
+        installer = (
+            ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
+            if shutil.which("uv")
+            else ["pip", "install", "-qU", "huggingface_hub"]
+        )
+        subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
+
+    _resolved_gguf_file, local_gguf_path = _resolve_and_download_gguf(cfg, hf_tok, lf)
+    lf.write("[bootstrap] GGUF ready at " + local_gguf_path + "\n")
+    lf.flush()
+
+    safe_cmd = list(cfg["cmd_argv"])
+    if safe_cmd and safe_cmd[0] == "llama-server":
+        safe_cmd[0] = llama_bin
+    placeholder = str(cfg["local_model_placeholder"])
+    safe_cmd = [local_gguf_path if tok == placeholder else tok for tok in safe_cmd]
+
+    lf.write("[bootstrap] Launching llama-server alias=" + cfg["served_name"] + " parallel=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\n")
+    lf.flush()
+    os.execvpe(safe_cmd[0], safe_cmd, env)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as exc:
+        sys.stderr.write("[bootstrap] FATAL llama-server bootstrap error: " + str(exc) + "\n")
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        _clear_own_pidfiles()
+        raise SystemExit(1)
+""".strip()
+    helpers = "\n\n".join((_REMOTE_SAFE_ARCHIVE_HELPER, _REMOTE_GIT_CHECKOUT_HELPER, _REMOTE_HF_GGUF_DOWNLOAD_HELPER))
+    return body.replace("__HELPERS__", helpers)
+
+
+def _build_polystrata_bootstrap_runner() -> str:
+    body = r"""
+import hashlib, hmac, importlib.util, json, os, pathlib, re, shutil, stat, subprocess, sys, tarfile, traceback, urllib.request, zipfile
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
+
+__HELPERS__
+
+def _clear_own_pidfiles():
+    me = str(os.getpid())
+    for pf in ("/content/vllm.pid", "/content/engine.pid"):
+        try:
+            if os.path.exists(pf) and open(pf, "r", encoding="utf-8").read().strip() == me:
+                os.remove(pf)
+        except Exception:
+            pass
+
+def _find_strata_poly(bin_root, src_repo):
+    for candidate in (
+        os.path.join(bin_root, "strata-poly"),
+        os.path.join(src_repo, "build", "bin", "strata-poly"),
+        os.path.join(src_repo, "build", "strata-poly"),
+        shutil.which("strata-poly"),
+    ):
+        if candidate and os.path.isfile(candidate):
+            os.chmod(candidate, os.stat(candidate).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return candidate
+    for root_dir in (bin_root, os.path.join(src_repo, "build")):
+        if os.path.isdir(root_dir):
+            for dp, _dn, fns in os.walk(root_dir):
+                if "strata-poly" in fns:
+                    p = os.path.join(dp, "strata-poly")
+                    os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    return p
+    return None
+
+def _collect_poly_lib_dirs(base_env, strata_bin, bin_root):
+    dirs = []
+    if strata_bin:
+        dirs.append(os.path.dirname(os.path.realpath(strata_bin)))
+    for root_dir in ("/opt/polystrata-venv", bin_root):
+        if os.path.isdir(root_dir):
+            for dp, _dn, fns in os.walk(root_dir):
+                if any(".so" in fn for fn in fns) and dp not in dirs:
+                    dirs.append(dp)
+    dirs.append("/usr/local/cuda/lib64")
+    existing = base_env.get("LD_LIBRARY_PATH", "")
+    if existing:
+        dirs.extend(p for p in existing.split(":") if p and p not in dirs)
+    return [p for p in dirs if p and os.path.isdir(p)]
+
+def _gpu_compute_caps():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+        caps = []
+        for raw in out.splitlines():
+            txt = raw.strip()
+            if not txt:
+                continue
+            parts = txt.split(".")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                caps.append(int(parts[0]) * 10 + int(parts[1]))
+        return caps
+    except Exception:
+        return []
+
+def main():
+    lf = sys.stdout
+    cfg = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+    env = os.environ.copy()
+    hf_tok = str(env.get("HF_TOKEN") or "")
+
+    venv_py = "/opt/polystrata-venv/bin/python"
+    src_repo = "/content/polystrata-src"
+    bin_root = "/content/polystrata-bin"
+    pinned_commit = str(cfg["polystrata_commit"])
+
+    lf.write("[bootstrap] Syncing PolyStrata runtime wrapper (commit " + pinned_commit[:12] + ")...\n")
+    lf.flush()
+    _git_checkout_pinned(
+        "https://github.com/simplexai-labs/PolyStrata.git",
+        src_repo,
+        pinned_commit,
+        lf,
+    )
+
+    if not os.path.isfile(venv_py):
+        lf.write("[bootstrap] Creating /opt/polystrata-venv and installing Python + CUDA 13.0 runtime wheels...\n")
+        lf.flush()
+        req_file = os.path.join(src_repo, "terminal", "requirements.txt")
+        if shutil.which("uv"):
+            subprocess.check_call(["uv", "venv", "/opt/polystrata-venv"], stdout=lf, stderr=lf, shell=False)
+            uv_args = ["uv", "pip", "install", "--python", venv_py]
+            if os.path.isfile(req_file):
+                uv_args.extend(["-r", req_file])
+            uv_args.extend(["huggingface_hub", "nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"])
+            subprocess.check_call(uv_args, stdout=lf, stderr=lf, shell=False)
+        else:
+            subprocess.check_call([sys.executable, "-m", "venv", "/opt/polystrata-venv"], stdout=lf, stderr=lf, shell=False)
+            pip_args = [venv_py, "-m", "pip", "install", "-q"]
+            if os.path.isfile(req_file):
+                pip_args.extend(["-r", req_file])
+            pip_args.extend(["huggingface_hub", "nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"])
+            subprocess.check_call(pip_args, stdout=lf, stderr=lf, shell=False)
+    else:
+        lf.write("[bootstrap] Reusing cached /opt/polystrata-venv\n")
+        lf.flush()
+
+    strata_bin = _find_strata_poly(bin_root, src_repo)
+    if not strata_bin:
+        pinned_tag = str(cfg["polystrata_tag"])
+        aname, aurl, expected_sha256 = cfg["polystrata_asset"]
+        lf.write("[bootstrap] Downloading pinned PolyStrata (" + pinned_tag + ") prebuilt archive: " + aname + "\n")
+        lf.flush()
+        installed_prebuilt = False
+        try:
+            shutil.rmtree(bin_root, ignore_errors=True)
+            os.makedirs(bin_root, exist_ok=True)
+            arch_path = os.path.join(bin_root, "release.tar.gz")
+            _download_verified_archive(
+                aurl,
+                "https://github.com/simplexai-labs/PolyStrata/releases/download/" + pinned_tag + "/",
+                expected_sha256,
+                arch_path,
+                bin_root,
+            )
+            strata_bin = _find_strata_poly(bin_root, src_repo)
+            if strata_bin:
+                build_json_path = os.path.join(os.path.dirname(os.path.realpath(strata_bin)), "BUILD.json")
+                caps = _gpu_compute_caps()
+                if caps and os.path.isfile(build_json_path):
+                    try:
+                        bmeta = json.loads(open(build_json_path, "r", encoding="utf-8").read())
+                        archs = [int(x) for x in (bmeta.get("archs") or [])]
+                        lf.write("[bootstrap] GPU compute_cap=" + str(caps) + ", prebuilt archs=" + str(archs) + "\n")
+                        lf.flush()
+                        if archs and not all(cc in archs for cc in caps):
+                            raise RuntimeError(
+                                "Prebuilt strata-poly targets CUDA archs " + str(archs) + ", GPU has " + str(caps)
+                            )
+                    except ValueError:
+                        pass
+                test_env = env.copy()
+                lib_dirs = _collect_poly_lib_dirs(test_env, strata_bin, bin_root)
+                test_env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+                chk = subprocess.run([strata_bin, "--help"], env=test_env, capture_output=True, text=True, timeout=20, shell=False)
+                if chk.returncode != 0:
+                    chk_out = (chk.stdout + "\n" + chk.stderr).strip()
+                    raise RuntimeError("strata-poly preflight failed: " + chk_out[:220])
+                lf.write("[bootstrap] Prebuilt strata-poly verified at " + strata_bin + "\n")
+                lf.flush()
+                installed_prebuilt = True
+        except Exception as exc:
+            lf.write("[bootstrap] Prebuilt strata-poly unusable (" + str(exc) + "); building native CUDA binary from pinned source...\n")
+            lf.flush()
+            shutil.rmtree(bin_root, ignore_errors=True)
+            strata_bin = None
+
+        if not installed_prebuilt:
+            engine_src = os.path.join(src_repo, "engine")
+            build_dir = os.path.join(src_repo, "build")
+            subprocess.check_call(
+                [
+                    "cmake",
+                    "-S",
+                    engine_src,
+                    "-B",
+                    build_dir,
+                    "-DSTRATA_ENABLE_CUDA=ON",
+                    "-DSTRATA_BUILD_POLY=ON",
+                    "-DSTRATA_BUILD_TESTS=OFF",
+                    "-DCMAKE_CUDA_ARCHITECTURES=native",
+                ],
+                stdout=lf,
+                stderr=lf,
+                shell=False,
+            )
+            subprocess.check_call(
+                ["cmake", "--build", build_dir, "--target", "strata-poly", "-j"],
+                stdout=lf,
+                stderr=lf,
+                shell=False,
+            )
+            strata_bin = _find_strata_poly(bin_root, src_repo)
+        if not strata_bin:
+            raise RuntimeError("Failed to install or locate strata-poly binary.")
+    else:
+        lf.write("[bootstrap] Reusing cached strata-poly binary at " + strata_bin + "\n")
+        lf.flush()
+
+    if importlib.util.find_spec("huggingface_hub") is None:
+        lf.write("[bootstrap] Installing huggingface_hub into system python for weight download...\n")
+        lf.flush()
+        installer = (
+            ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
+            if shutil.which("uv")
+            else ["pip", "install", "-qU", "huggingface_hub"]
+        )
+        subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
+
+    _resolved_gguf_file, local_gguf_path = _resolve_and_download_gguf(cfg, hf_tok, lf)
+    lf.write("[bootstrap] GGUF ready at " + local_gguf_path + "\n")
+    lf.flush()
+
+    tools_dir = os.path.join(src_repo, "terminal", "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from gguf_reader import GGUFFile
+
+    gguf_arch = str(GGUFFile(pathlib.Path(local_gguf_path)).metadata.get("general.architecture") or "").strip().lower()
+    supported_archs = set(str(x).lower() for x in cfg["supported_archs"])
+    lf.write("[bootstrap] Detected GGUF general.architecture=" + (gguf_arch or "unknown") + "\n")
+    lf.flush()
+    if gguf_arch not in supported_archs:
+        raise RuntimeError(
+            "PolyStrata does not support GGUF architecture '"
+            + (gguf_arch or "unknown")
+            + "' (supported: "
+            + ", ".join(sorted(supported_archs))
+            + "). Switch to llama.cpp for standard GGUF checkpoints."
+        )
+
+    model_key_hash = hashlib.sha256((cfg["model"] + "::" + local_gguf_path).encode("utf-8")).hexdigest()[:12]
+    tok_dir = "/content/polystrata-tok-" + model_key_hash
+    if not os.path.isfile(os.path.join(tok_dir, "vocab.json")):
+        os.makedirs(tok_dir, exist_ok=True)
+        lf.write("[bootstrap] Extracting tokenizer pack from GGUF metadata...\n")
+        lf.flush()
+        subprocess.check_call(
+            [venv_py, os.path.join(tools_dir, "strata_tokenizer.py"), "--gguf", local_gguf_path, "--out", tok_dir],
+            stdout=lf,
+            stderr=lf,
+            shell=False,
+        )
+
+    raw_argv = list(cfg["cmd_argv"])
+    extra_engine_args = []
+    i = 1
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok in ("--hf-repo", "--hf-file", "--alias", "--max-context", "--ctx-size", "--parallel", "--batch", "--slots"):
+            i += 2
+            continue
+        extra_engine_args.append(tok)
+        i += 1
+
+    lib_dirs = _collect_poly_lib_dirs(env, strata_bin, bin_root)
+    env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+    os.makedirs("/content/polystrata-run", exist_ok=True)
+    config_path = "/content/strata-active.json"
+    active_cfg = {
+        "exe": strata_bin,
+        "args": ["--model", local_gguf_path, "--max-context", str(cfg["max_model_len"]), *extra_engine_args],
+        "cwd": "/content/polystrata-run",
+        "tokenizer": tok_dir,
+        "model_name": cfg["served_name"],
+        "display_name": cfg["served_name"],
+        "arch": gguf_arch,
+        "log": "/content/polystrata-engine.log",
+        "lib_dirs": lib_dirs,
+        "parallel": int(cfg["max_num_seqs"]),
+    }
+    with open(config_path, "w", encoding="utf-8") as cf:
+        json.dump(active_cfg, cf, indent=2)
+
+    serve_py = os.path.join(src_repo, "terminal", "serve", "server.py")
+    safe_cmd = [
+        venv_py,
+        serve_py,
+        "--engine",
+        "strata",
+        "--config",
+        config_path,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--parallel",
+        str(cfg["max_num_seqs"]),
+    ]
+    lf.write(
+        "[bootstrap] Launching PolyStrata (strata-poly) alias="
+        + cfg["served_name"]
+        + " arch="
+        + gguf_arch
+        + " parallel="
+        + str(cfg["max_num_seqs"])
+        + ": "
+        + " ".join(safe_cmd)
+        + "\n"
+    )
+    lf.flush()
+    os.execvpe(safe_cmd[0], safe_cmd, env)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as exc:
+        sys.stderr.write("[bootstrap] FATAL PolyStrata bootstrap error: " + str(exc) + "\n")
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        _clear_own_pidfiles()
+        raise SystemExit(1)
+""".strip()
+    helpers = "\n\n".join((_REMOTE_SAFE_ARCHIVE_HELPER, _REMOTE_GIT_CHECKOUT_HELPER, _REMOTE_HF_GGUF_DOWNLOAD_HELPER))
+    return body.replace("__HELPERS__", helpers)
+
 
 def build_remote_llama_launch_code(
     model: str,
@@ -1092,179 +1775,15 @@ def build_remote_llama_launch_code(
             "gguf_preferred_order": list(_GGUF_PREFERRED_ORDER),
         }
     )
-    return f"""
-import hashlib, hmac, importlib.util, json, os, re, shutil, signal, stat, subprocess, tarfile, time, urllib.request, zipfile
-
-cfg = json.loads({payload!r})
-env = None
-cmd = []
-_hf_tok = ""
-_vllm_key = ""
-
-{_REMOTE_PID_HELPERS}
-
-{_REMOTE_KILL_HELPER}
-
-{_REMOTE_LOG_ROTATE_HELPER}
-
-{_REMOTE_SAFE_ARCHIVE_HELPER}
-
-{_REMOTE_GIT_CHECKOUT_HELPER}
-
-{_REMOTE_HF_GGUF_DOWNLOAD_HELPER}
-
-try:
-{_REMOTE_PREFLIGHT_RESTART}
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
-    env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    if _vllm_key:
-        env["LLAMA_API_KEY"] = _vllm_key
-
-    def _find_llama_server():
-        for candidate in (
-            shutil.which("llama-server"),
-            "/content/llama-bin/llama-server",
-            "/content/llama.cpp/build/bin/llama-server",
-            "/usr/local/bin/llama-server",
-        ):
-            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-        for root_dir in ("/content/llama-bin", "/content/llama.cpp/build"):
-            if os.path.isdir(root_dir):
-                for dp, _dn, fns in os.walk(root_dir):
-                    if "llama-server" in fns:
-                        p = os.path.join(dp, "llama-server")
-                        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                        return p
-        return None
-
-    def _collect_llama_ld_path(base_env, srv_bin):
-        dirs = []
-        if srv_bin:
-            dirs.append(os.path.dirname(os.path.realpath(srv_bin)))
-        if os.path.isdir("/content/llama-bin"):
-            for dp, _dn, fns in os.walk("/content/llama-bin"):
-                if any(".so" in fn for fn in fns) and dp not in dirs:
-                    dirs.append(dp)
-        dirs.append("/usr/local/cuda/lib64")
-        existing = base_env.get("LD_LIBRARY_PATH", "")
-        if existing:
-            dirs.append(existing)
-        return ":".join(p for p in dirs if p)
-
-    llama_bin = _find_llama_server()
-    if not llama_bin:
-        with open("/content/vllm.log", "a") as lf:
-            pinned_tag = str(cfg["llama_tag"])
-            pinned_commit = str(cfg["llama_commit"])
-            lf.write("[bootstrap] Installing pinned llama-server (llama.cpp " + pinned_tag + ") on Colab runtime...\\n")
-            lf.flush()
-            installed_prebuilt = False
-            try:
-                chosen_items = list(cfg["llama_assets"])
-                if chosen_items:
-                    shutil.rmtree("/content/llama-bin", ignore_errors=True)
-                    os.makedirs("/content/llama-bin", exist_ok=True)
-                    for idx, (aname, aurl, expected_sha256) in enumerate(chosen_items):
-                        arch_path = "/content/llama-bin/release_" + str(idx) + (".tar.gz" if aname.endswith(".tar.gz") else ".zip")
-                        lf.write("[bootstrap] Downloading pinned llama.cpp release (" + pinned_tag + "): " + aname + "\\n")
-                        lf.flush()
-                        _download_verified_archive(
-                            aurl,
-                            "https://github.com/ggml-org/llama.cpp/releases/download/" + pinned_tag + "/",
-                            expected_sha256,
-                            arch_path,
-                            "/content/llama-bin",
-                        )
-                    llama_bin = _find_llama_server()
-                    if llama_bin:
-                        test_env = env.copy()
-                        test_env["LD_LIBRARY_PATH"] = _collect_llama_ld_path(test_env, llama_bin)
-                        chk = subprocess.run([llama_bin, "--list-devices"], env=test_env, capture_output=True, text=True, timeout=20, shell=False)
-                        chk_out = (chk.stdout + "\\n" + chk.stderr).strip()
-                        if chk.returncode != 0 or "cuda" not in chk_out.lower():
-                            lf.write("[bootstrap] Prebuilt llama-server CUDA check failed (" + chk_out[:200] + "); falling back to pinned CUDA source build...\\n")
-                            lf.flush()
-                            shutil.rmtree("/content/llama-bin", ignore_errors=True)
-                            llama_bin = None
-                    installed_prebuilt = bool(llama_bin)
-            except Exception as exc:
-                lf.write("[bootstrap] Prebuilt llama-server download/verify failed (" + str(exc) + "); building pinned CUDA binary...\\n")
-                lf.flush()
-                shutil.rmtree("/content/llama-bin", ignore_errors=True)
-
-            if not installed_prebuilt:
-                src_repo = "/content/llama.cpp"
-                _git_checkout_pinned("https://github.com/ggml-org/llama.cpp.git", src_repo, pinned_commit, lf)
-                subprocess.check_call(
-                    [
-                        "cmake", "-S", src_repo, "-B", src_repo + "/build",
-                        "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native",
-                        "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_CURL=OFF",
-                    ],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                subprocess.check_call(
-                    ["cmake", "--build", src_repo + "/build", "--target", "llama-server", "-j"],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                llama_bin = _find_llama_server()
-            if not llama_bin:
-                raise RuntimeError("Failed to install or locate llama-server binary.")
-
-    env["LD_LIBRARY_PATH"] = _collect_llama_ld_path(env, llama_bin)
-
-    if importlib.util.find_spec("huggingface_hub") is None:
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing huggingface_hub...\\n")
-            lf.flush()
-            installer = (
-                ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
-                if shutil.which("uv")
-                else ["pip", "install", "-qU", "huggingface_hub"]
-            )
-            subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
-
-    with open("/content/vllm.log", "a") as lf:
-        _resolved_gguf_file, local_gguf_path = _resolve_and_download_gguf(cfg, _hf_tok, lf)
-
-    safe_cmd = list(cfg["cmd_argv"])
-    if safe_cmd and safe_cmd[0] == "llama-server":
-        safe_cmd[0] = llama_bin
-    placeholder = str(cfg["local_model_placeholder"])
-    safe_cmd = [local_gguf_path if tok == placeholder else tok for tok in safe_cmd]
-    cmd = list(safe_cmd)
-
-    with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Launching llama-server alias=" + cfg["served_name"] + " parallel=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\\n")
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("LLAMA_API_KEY", None)
-        env.pop("VLLM_API_KEY", None)
-    cmd = []
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, cmd, _hf_tok, _vllm_key
-    for _k in ("api", "rel_req"):
-        globals().pop(_k, None)
-""".strip()
+    return _build_detached_launcher_code(
+        payload=payload,
+        api_key_env_var="LLAMA_API_KEY",
+        require_nonempty_api_key=False,
+        runner_path="/content/.llama-bootstrap.py",
+        cfg_path="/content/.llama-bootstrap.json",
+        engine_label="llama-server",
+        runner_code=_build_llama_bootstrap_runner(),
+    )
 
 
 def build_remote_polystrata_launch_code(
@@ -1312,312 +1831,12 @@ def build_remote_polystrata_launch_code(
             "gguf_preferred_order": list(_GGUF_PREFERRED_ORDER),
         }
     )
-    return f"""
-import hashlib, hmac, importlib.util, json, os, pathlib, re, shutil, signal, stat, subprocess, sys, tarfile, time, urllib.request, zipfile
-
-cfg = json.loads({payload!r})
-env = None
-cmd = []
-_hf_tok = ""
-_vllm_key = ""
-
-{_REMOTE_PID_HELPERS}
-
-{_REMOTE_KILL_HELPER}
-
-{_REMOTE_LOG_ROTATE_HELPER}
-
-{_REMOTE_SAFE_ARCHIVE_HELPER}
-
-{_REMOTE_GIT_CHECKOUT_HELPER}
-
-{_REMOTE_HF_GGUF_DOWNLOAD_HELPER}
-
-try:
-{_REMOTE_PREFLIGHT_RESTART}
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
-    env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    env.pop("STRATA_API_KEY", None)
-    if _vllm_key.strip():
-        env["STRATA_API_KEY"] = _vllm_key.strip()
-
-    venv_py = "/opt/polystrata-venv/bin/python"
-    src_repo = "/content/polystrata-src"
-    bin_root = "/content/polystrata-bin"
-
-    def _find_strata_poly():
-        for candidate in (
-            os.path.join(bin_root, "strata-poly"),
-            os.path.join(src_repo, "build", "bin", "strata-poly"),
-            os.path.join(src_repo, "build", "strata-poly"),
-            shutil.which("strata-poly"),
-        ):
-            if candidate and os.path.isfile(candidate):
-                os.chmod(candidate, os.stat(candidate).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                return candidate
-        for root_dir in (bin_root, os.path.join(src_repo, "build")):
-            if os.path.isdir(root_dir):
-                for dp, _dn, fns in os.walk(root_dir):
-                    if "strata-poly" in fns:
-                        p = os.path.join(dp, "strata-poly")
-                        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                        return p
-        return None
-
-    def _collect_poly_lib_dirs(base_env, strata_bin):
-        dirs = []
-        if strata_bin:
-            dirs.append(os.path.dirname(os.path.realpath(strata_bin)))
-        for root_dir in ("/opt/polystrata-venv", bin_root):
-            if os.path.isdir(root_dir):
-                for dp, _dn, fns in os.walk(root_dir):
-                    if any(".so" in fn for fn in fns) and dp not in dirs:
-                        dirs.append(dp)
-        dirs.append("/usr/local/cuda/lib64")
-        existing = base_env.get("LD_LIBRARY_PATH", "")
-        if existing:
-            dirs.extend(p for p in existing.split(":") if p and p not in dirs)
-        return [p for p in dirs if p and os.path.isdir(p)]
-
-    def _gpu_compute_caps():
-        try:
-            out = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-                text=True,
-                timeout=10,
-                shell=False,
-            )
-            caps = []
-            for raw in out.splitlines():
-                txt = raw.strip()
-                if not txt:
-                    continue
-                parts = txt.split(".")
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    caps.append(int(parts[0]) * 10 + int(parts[1]))
-            return caps
-        except Exception:
-            return []
-
-    with open("/content/vllm.log", "a") as lf:
-        _git_checkout_pinned(
-            "https://github.com/simplexai-labs/PolyStrata.git",
-            src_repo,
-            str(cfg["polystrata_commit"]),
-            lf,
-        )
-
-        if not os.path.isfile(venv_py):
-            lf.write("[bootstrap] Creating /opt/polystrata-venv and installing PolyStrata runtime dependencies...\\n")
-            lf.flush()
-            if shutil.which("uv"):
-                subprocess.check_call(["uv", "venv", "/opt/polystrata-venv"], stdout=lf, stderr=lf, shell=False)
-                req_file = os.path.join(src_repo, "terminal", "requirements.txt")
-                uv_args = ["uv", "pip", "install", "--python", venv_py]
-                if os.path.isfile(req_file):
-                    uv_args.extend(["-r", req_file])
-                uv_args.extend(["huggingface_hub", "nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"])
-                subprocess.check_call(uv_args, stdout=lf, stderr=lf, shell=False)
-            else:
-                subprocess.check_call([sys.executable, "-m", "venv", "/opt/polystrata-venv"], stdout=lf, stderr=lf, shell=False)
-                req_file = os.path.join(src_repo, "terminal", "requirements.txt")
-                pip_args = [venv_py, "-m", "pip", "install", "-q"]
-                if os.path.isfile(req_file):
-                    pip_args.extend(["-r", req_file])
-                pip_args.extend(["huggingface_hub", "nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"])
-                subprocess.check_call(pip_args, stdout=lf, stderr=lf, shell=False)
-
-        strata_bin = _find_strata_poly()
-        if not strata_bin:
-            pinned_tag = str(cfg["polystrata_tag"])
-            aname, aurl, expected_sha256 = cfg["polystrata_asset"]
-            lf.write("[bootstrap] Installing pinned PolyStrata (" + pinned_tag + ") prebuilt runtime...\\n")
-            lf.flush()
-            installed_prebuilt = False
-            try:
-                shutil.rmtree(bin_root, ignore_errors=True)
-                os.makedirs(bin_root, exist_ok=True)
-                arch_path = os.path.join(bin_root, "release.tar.gz")
-                _download_verified_archive(
-                    aurl,
-                    "https://github.com/simplexai-labs/PolyStrata/releases/download/" + pinned_tag + "/",
-                    expected_sha256,
-                    arch_path,
-                    bin_root,
-                )
-                strata_bin = _find_strata_poly()
-                if strata_bin:
-                    build_json_path = os.path.join(os.path.dirname(os.path.realpath(strata_bin)), "BUILD.json")
-                    caps = _gpu_compute_caps()
-                    if caps and os.path.isfile(build_json_path):
-                        try:
-                            bmeta = json.loads(open(build_json_path, "r", encoding="utf-8").read())
-                            archs = [int(x) for x in (bmeta.get("archs") or [])]
-                            if archs and not all(cc in archs for cc in caps):
-                                raise RuntimeError(
-                                    "Prebuilt strata-poly targets CUDA archs " + str(archs) + ", GPU has " + str(caps)
-                                )
-                        except ValueError:
-                            pass
-                    test_env = env.copy()
-                    lib_dirs = _collect_poly_lib_dirs(test_env, strata_bin)
-                    test_env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
-                    chk = subprocess.run([strata_bin, "--help"], env=test_env, capture_output=True, text=True, timeout=20, shell=False)
-                    if chk.returncode != 0:
-                        chk_out = (chk.stdout + "\\n" + chk.stderr).strip()
-                        raise RuntimeError("strata-poly preflight failed: " + chk_out[:220])
-                    installed_prebuilt = True
-            except Exception as exc:
-                lf.write("[bootstrap] Prebuilt strata-poly unusable (" + str(exc) + "); building native CUDA binary from pinned source...\\n")
-                lf.flush()
-                shutil.rmtree(bin_root, ignore_errors=True)
-                strata_bin = None
-
-            if not installed_prebuilt:
-                engine_src = os.path.join(src_repo, "engine")
-                build_dir = os.path.join(src_repo, "build")
-                subprocess.check_call(
-                    [
-                        "cmake",
-                        "-S",
-                        engine_src,
-                        "-B",
-                        build_dir,
-                        "-DSTRATA_ENABLE_CUDA=ON",
-                        "-DSTRATA_BUILD_POLY=ON",
-                        "-DSTRATA_BUILD_TESTS=OFF",
-                        "-DCMAKE_CUDA_ARCHITECTURES=native",
-                    ],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                subprocess.check_call(
-                    ["cmake", "--build", build_dir, "--target", "strata-poly", "-j"],
-                    stdout=lf,
-                    stderr=lf,
-                    shell=False,
-                )
-                strata_bin = _find_strata_poly()
-            if not strata_bin:
-                raise RuntimeError("Failed to install or locate strata-poly binary.")
-
-        if importlib.util.find_spec("huggingface_hub") is None:
-            lf.write("[bootstrap] Installing huggingface_hub into system python for weight download...\\n")
-            lf.flush()
-            installer = (
-                ["uv", "pip", "install", "--system", "-U", "huggingface_hub"]
-                if shutil.which("uv")
-                else ["pip", "install", "-qU", "huggingface_hub"]
-            )
-            subprocess.check_call(installer, stdout=lf, stderr=lf, shell=False)
-
-        _resolved_gguf_file, local_gguf_path = _resolve_and_download_gguf(cfg, _hf_tok, lf)
-
-        tools_dir = os.path.join(src_repo, "terminal", "tools")
-        if tools_dir not in sys.path:
-            sys.path.insert(0, tools_dir)
-        from gguf_reader import GGUFFile  # type: ignore
-
-        gguf_arch = str(GGUFFile(pathlib.Path(local_gguf_path)).metadata.get("general.architecture") or "").strip().lower()
-        supported_archs = set(str(x).lower() for x in cfg["supported_archs"])
-        if gguf_arch not in supported_archs:
-            raise RuntimeError(
-                "PolyStrata does not support GGUF architecture '"
-                + (gguf_arch or "unknown")
-                + "' (supported: "
-                + ", ".join(sorted(supported_archs))
-                + "). Switch to llama.cpp for standard GGUF checkpoints."
-            )
-
-        model_key_hash = hashlib.sha256((cfg["model"] + "::" + local_gguf_path).encode("utf-8")).hexdigest()[:12]
-        tok_dir = "/content/polystrata-tok-" + model_key_hash
-        if not os.path.isfile(os.path.join(tok_dir, "vocab.json")):
-            os.makedirs(tok_dir, exist_ok=True)
-            lf.write("[bootstrap] Extracting tokenizer pack from GGUF metadata...\\n")
-            lf.flush()
-            subprocess.check_call(
-                [venv_py, os.path.join(tools_dir, "strata_tokenizer.py"), "--gguf", local_gguf_path, "--out", tok_dir],
-                stdout=lf,
-                stderr=lf,
-                shell=False,
-            )
-
-        raw_argv = list(cfg["cmd_argv"])
-        extra_engine_args = []
-        i = 1
-        while i < len(raw_argv):
-            tok = raw_argv[i]
-            if tok in ("--hf-repo", "--hf-file", "--alias", "--max-context", "--ctx-size", "--parallel", "--batch", "--slots"):
-                i += 2
-                continue
-            extra_engine_args.append(tok)
-            i += 1
-
-        lib_dirs = _collect_poly_lib_dirs(env, strata_bin)
-        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
-        os.makedirs("/content/polystrata-run", exist_ok=True)
-        config_path = "/content/strata-active.json"
-        active_cfg = {{
-            "exe": strata_bin,
-            "args": ["--model", local_gguf_path, "--max-context", str(cfg["max_model_len"]), *extra_engine_args],
-            "cwd": "/content/polystrata-run",
-            "tokenizer": tok_dir,
-            "model_name": cfg["served_name"],
-            "display_name": cfg["served_name"],
-            "arch": gguf_arch,
-            "log": "/content/polystrata-engine.log",
-            "lib_dirs": lib_dirs,
-            "parallel": int(cfg["max_num_seqs"]),
-        }}
-        with open(config_path, "w", encoding="utf-8") as cf:
-            json.dump(active_cfg, cf, indent=2)
-
-        serve_py = os.path.join(src_repo, "terminal", "serve", "server.py")
-        cmd = [
-            venv_py,
-            serve_py,
-            "--engine",
-            "strata",
-            "--config",
-            config_path,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8000",
-            "--parallel",
-            str(cfg["max_num_seqs"]),
-        ]
-        lf.write(
-            "[bootstrap] Launching PolyStrata (strata-poly) alias="
-            + cfg["served_name"]
-            + " arch="
-            + gguf_arch
-            + " parallel="
-            + str(cfg["max_num_seqs"])
-            + ": "
-            + " ".join(cmd)
-            + "\\n"
-        )
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("STRATA_API_KEY", None)
-        env.pop("VLLM_API_KEY", None)
-    cmd = []
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, cmd, _hf_tok, _vllm_key
-""".strip()
+    return _build_detached_launcher_code(
+        payload=payload,
+        api_key_env_var="STRATA_API_KEY",
+        require_nonempty_api_key=True,
+        runner_path="/content/.polystrata-bootstrap.py",
+        cfg_path="/content/.polystrata-bootstrap.json",
+        engine_label="PolyStrata",
+        runner_code=_build_polystrata_bootstrap_runner(),
+    )

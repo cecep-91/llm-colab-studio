@@ -335,3 +335,67 @@ export interface AppSnapshot {
     last_error: string | null;
   };
 }
+
+export interface RemoteProcessInfo {
+  pid: number;
+  cpu_pct: number;
+  rss_mib: number;
+  elapsed: string;
+  cmd: string;
+}
+
+export interface DevCliTraceEntry {
+  ts: number;
+  time: string;
+  cmd: string;
+  returncode: number | null;
+  duration_ms: number;
+  status: "ok" | "error" | "timeout" | string;
+  detail: string;
+}
+
+export interface DevSnapshot {
+  ts: number;
+  phase: string;
+  engine: EngineId;
+  model: string;
+  gguf_file: string;
+  served_model_name: string;
+  session_name: string;
+  session: ColabSessionItem | null;
+  tunnel: {
+    running: boolean;
+    local_url: string | null;
+    bind_hosts: string[];
+    pid: number | null;
+  };
+  keepalive: {
+    last_ping_ts: number | null;
+    ping_count: number;
+    latency_ms: number | null;
+    status: string;
+  };
+  last_error: string | null;
+  consecutive_deploy_failures: number;
+  launch_command: string;
+  gpu: GpuMetrics | null;
+  vm: VmMetrics;
+  vllm_alive: boolean;
+  vllm_ready: boolean;
+  vllm_pid: number | null;
+  vllm_cmdline: string;
+  models: string[];
+  heartbeat_ts: number | null;
+  log_tail: string;
+  log_size_bytes: number;
+  engine_log_tail: string;
+  engine_log_size_bytes: number;
+  active_processes: RemoteProcessInfo[];
+  workspace: {
+    entries: Array<{ name: string; type: "dir" | "file"; size_mib: number | null }>;
+    models: Array<{ name: string; size_gib: number }>;
+    venvs: Record<string, boolean>;
+  };
+  events: Array<{ time: string; level: string; msg: string }>;
+  cli_trace: DevCliTraceEntry[];
+}

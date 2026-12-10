@@ -2667,7 +2667,16 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
         self.assertIn("os.path.isabs(member.linkname)", llama_code)
         self.assertIn("elif not (member.isfile() or member.isdir()):", llama_code)
 
-        # polystrata specific safety & pinned release checks
+        # polystrata specific safety, detached runner & pinned release checks
+        self.assertIn("/content/.llama-bootstrap.py", llama_code)
+        self.assertIn("/content/.polystrata-bootstrap.py", poly_code)
+        self.assertIn("os.execvpe(safe_cmd[0], safe_cmd, env)", llama_code)
+        self.assertIn("os.execvpe(safe_cmd[0], safe_cmd, env)", poly_code)
+        # Ensure secrets are popped into env before dumping sanitized cfg JSON to disk
+        self.assertLess(llama_code.index('cfg.pop("hf_token"'), llama_code.index("json.dump(cfg, cf)"))
+        self.assertLess(llama_code.index('cfg.pop("vllm_api_key"'), llama_code.index("json.dump(cfg, cf)"))
+        self.assertLess(poly_code.index('cfg.pop("hf_token"'), poly_code.index("json.dump(cfg, cf)"))
+        self.assertLess(poly_code.index('cfg.pop("vllm_api_key"'), poly_code.index("json.dump(cfg, cf)"))
         poly_cfg = _extract_remote_cfg(poly_code)
         self.assertIn(POLYSTRATA_PINNED_TAG, poly_code)
         self.assertIn(POLYSTRATA_PINNED_COMMIT, poly_code)
@@ -2798,6 +2807,76 @@ class MultiEngineLaunchSecurityAndInspectTests(unittest.TestCase):
                 max_num_seqs=2,
                 cfg={"max_model_len": 32768, "extra_sglang_args": "--host 0.0.0.0"},
             )
+
+    def test_dev_state_endpoint_ssh_websocket_guards_and_hardened_ssh_argv(self):
+        from starlette.websockets import WebSocketDisconnect as StarletteWsDisconnect
+
+        with _browser_client() as client:
+            # 1. /api/dev/state requires superuser auth
+            self.assertEqual(client.get("/api/dev/state").status_code, 401)
+
+            # 2. /api/dev/ssh fails closed on cross-origin and unauthenticated handshakes
+            with self.assertRaises(StarletteWsDisconnect) as ctx_origin:
+                with client.websocket_connect("/api/dev/ssh", headers={"Origin": "https://evil.example"}):
+                    pass
+            self.assertEqual(ctx_origin.exception.code, 4403)
+
+            with self.assertRaises(StarletteWsDisconnect) as ctx_unauth:
+                with client.websocket_connect("/api/dev/ssh", headers={"Origin": "http://testserver"}):
+                    pass
+            self.assertEqual(ctx_unauth.exception.code, 4401)
+
+            # 3. Authenticated superuser gets scrubbed developer diagnostics + no-store
+            self._login_admin(client)
+            ctrl = get_controller()
+            with ctrl.lock:
+                ctrl.state["sessions"] = [
+                    {"name": ctrl.config["session_name"], "endpoint": "gpu-g4-test", "hardware": "G4", "shape": "High-RAM"}
+                ]
+                ctrl.state["remote"]["log_tail"] = "[bootstrap] downloading weights..."
+                ctrl.state["remote"]["engine_log_tail"] = "[strata] READY"
+                ctrl.state["remote"]["active_processes"] = [
+                    {"pid": 4242, "cpu_pct": 12.5, "rss_mib": 256.0, "elapsed": "00:15", "cmd": "python3 /content/.polystrata-bootstrap.py"}
+                ]
+            try:
+                resp = client.get("/api/dev/state")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("cache-control"), "no-store")
+                body = resp.json()
+                self.assertIn("downloading weights", body["log_tail"])
+                self.assertIn("[strata] READY", body["engine_log_tail"])
+                self.assertEqual(body["active_processes"][0]["pid"], 4242)
+                self.assertIn("cli_trace", body)
+                self.assertIn("workspace", body)
+                self.assertIn("launch_command", body)
+
+                # 4. build_interactive_ssh_command enforces pinned hardened OpenSSH targeting root@colab-runtime
+                with tempfile.TemporaryDirectory(prefix="llm_dev_ssh_") as tmp_dir:
+                    key_p = Path(tmp_dir) / "tunnel_ed25519"
+                    kh_p = Path(tmp_dir) / "known_hosts"
+                    key_p.write_text("k", encoding="utf-8")
+                    kh_p.write_text("colab-runtime ssh-ed25519 AAAA\n", encoding="utf-8")
+                    with (
+                        patch.object(ctrl, "_ensure_tunnel_key", return_value=key_p),
+                        patch.object(ctrl, "_fetch_and_pin_ssh_host_key", return_value=(kh_p, True)),
+                    ):
+                        ssh_cmd, ssh_env, sess = ctrl.build_interactive_ssh_command()
+                    self.assertEqual(sess, ctrl.config["session_name"])
+                    self.assertEqual(ssh_cmd[0:2], ["ssh", "-tt"])
+                    self.assertEqual(ssh_cmd[-1], "root@colab-runtime")
+                    self.assertIn("ForwardAgent=no", ssh_cmd)
+                    self.assertIn("PermitLocalCommand=no", ssh_cmd)
+                    self.assertIn("StrictHostKeyChecking=yes", ssh_cmd)
+                    self.assertEqual(ssh_env.get("TERM"), "xterm-256color")
+                    self.assertNotIn("DATABASE_URL", ssh_env)
+                    self.assertNotIn("AUTH_SECRET", ssh_env)
+                    self.assertNotIn("VLLM_API_KEY", ssh_env)
+                    self.assertNotIn("HF_TOKEN", ssh_env)
+            finally:
+                with ctrl.lock:
+                    ctrl.state["sessions"] = []
+                    ctrl.state["remote"]["active_processes"] = []
+                    ctrl.state["remote"]["engine_log_tail"] = ""
 
     def test_quick_test_chat_measures_experimental_token_speed(self):
         with _browser_client() as client:
@@ -4701,8 +4780,23 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
             max_num_seqs=2,
             cfg={"max_model_len": 32768, "gguf_file": "Example-Q4_K_M.gguf"},
         )
-        # Locate the exact `if arch_path.endswith(".tar.gz"): ... else: ...` node in the generated script
-        tree = ast.parse(llama_code)
+        # Locate the embedded detached runner source `_RUNNER_CODE` and parse its archive extraction guard
+        outer_tree = ast.parse(llama_code)
+        runner_src: str | None = None
+        for node in outer_tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "_RUNNER_CODE"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                runner_src = node.value.value
+                break
+        self.assertIsNotNone(runner_src, "Detached _RUNNER_CODE missing from llama launch script")
+        assert runner_src is not None
+        tree = ast.parse(runner_src)
         extract_if: ast.If | None = None
         for node in ast.walk(tree):
             if (

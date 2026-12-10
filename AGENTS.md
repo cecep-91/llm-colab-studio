@@ -4,7 +4,7 @@ Guidance for coding agents and contributors working in this repository.
 
 ## Project Scope & Google Colab ToS Boundary
 
-LLM Colab Studio is a **personal, single-account, self-hosted** control plane for serving open-weight LLMs (**vLLM**, **SGLang**, and **llama.cpp GGUF**) on the operator's own Google Colab GPU via the official [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) package (Apache-2.0).
+LLM Colab Studio is a **personal, single-account, self-hosted** control plane for serving open-weight LLMs (**vLLM**, **SGLang**, **llama.cpp GGUF**, and **PolyStrata**) on the operator's own Google Colab GPU via the official [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) package (Apache-2.0).
 
 **Non-negotiable boundaries:**
 - **Single-account Google Colab ToS compliance:** Never add multi-account pooling/clustering, account rotation, password harvesting, or private web-scraping / anti-detection workarounds. Stick strictly to the official `google-colab-cli` package and official Google OAuth2 endpoints.
@@ -29,7 +29,7 @@ backend/
   colab_oauth.py      PKCE OAuth2 flow helpers and callback parsing.
   colab_parsers.py    ANSI-stripped parsers for colab-cli sessions, usage, region & GPU eligibility.
   launch_args.py      Strict zero-shell-injection allowlist parser & canonical argv builder
-                      for vllm, sglang, and llama_cpp.
+                      for vllm, sglang, llama_cpp, and polystrata.
   remote_scripts.py   Remote Colab launcher/probe/stop script builders (shell=False, env secrets).
   concurrency.py      VRAM-aware KV-cache & concurrency calculator.
   hf_inspector.py     HuggingFace & GGUF model metadata inspector with bounded TTL cache.
@@ -39,7 +39,7 @@ frontend/
   src/App.tsx         Auth shell, AbortController polling, ErrorBoundary, lazy-loaded tabs.
   src/lib/api.ts      Unified apiRequest (X-Requested-With, typed ApiError, global 401 sign-out).
   src/lib/launchArgs.ts  Client-side launch command builder/parser (must stay aligned with backend).
-  src/components/     OverviewTab, ModelScalingTab, TelemetryTab, ColabSecurityTab,
+  src/components/     OverviewTab, ModelScalingTab, TelemetryTab, DeveloperTab, ColabSecurityTab,
                       ColabOAuthDialog, AdvancedCommandEditor, CostGuardPanel, LoginScreen.
   src/__tests__/      Vitest + React Testing Library test suite.
 
@@ -63,7 +63,7 @@ docker-compose.traefik.yml
 2. **No `shell=True` & Subprocess / Secret Hygiene:**
    - Every local subprocess (`colab`, `ssh`, `ssh-keygen`) and remote engine launch (`vllm`, `sglang`, `llama-server`) must pass a structured `list[str]` `argv` with `shell=False`.
    - Local child processes must receive a minimal allowlisted environment—never pass `DATABASE_URL`, `POSTGRES_PASSWORD`, `ADMIN_PASSWORD`, `VLLM_API_KEY`, or `HF_TOKEN` into `colab`/`ssh` subprocesses.
-   - Pass inference API keys to remote engines via environment variables (`VLLM_API_KEY`, `SGLANG_API_KEY`, `LLAMA_API_KEY`), never CLI `--api-key` argv or periodic `colab exec` probe code; scrub known secret values from logs, events, and errors.
+   - Pass inference API keys to remote engines via environment variables (`VLLM_API_KEY`, `SGLANG_API_KEY`, `LLAMA_API_KEY`, `STRATA_API_KEY`), never CLI `--api-key` argv or periodic `colab exec` probe code; scrub known secret values from logs, events, and errors.
 
 3. **CSRF, Auth & Proxy Header Rules:**
    - Session cookies use `HttpOnly`, `SameSite=Strict`, and `Secure` on HTTPS/Traefik.
