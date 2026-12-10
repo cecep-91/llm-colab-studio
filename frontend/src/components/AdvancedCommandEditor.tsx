@@ -248,7 +248,10 @@ function AdvancedCommandEditorBody({
         sglangReasoningParser: getExtraFlagValue("sglang", extraSglangArgs, "--reasoning-parser"),
         sglangSchedulePolicy: getExtraFlagValue("sglang", extraSglangArgs, "--schedule-policy") || "lpm",
         sglangDisableRadix: hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-radix-cache"),
-        sglangDisableCudaGraph: hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-cuda-graph"),
+        sglangDisableCudaGraph:
+          hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-cuda-graph") ||
+          (hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-decode-cuda-graph") &&
+            hasExtraBoolFlag("sglang", extraSglangArgs, "--disable-prefill-cuda-graph")),
         sglangTrustRemote: hasExtraBoolFlag("sglang", extraSglangArgs, "--trust-remote-code"),
       };
     }
@@ -580,14 +583,14 @@ function AdvancedCommandEditorBody({
               <FlagSwitchCard
                 id="sglang-disable-cudagraph"
                 title="Disable CUDA Graph"
-                flag="--disable-cuda-graph"
+                flag="--disable-decode-cuda-graph --disable-prefill-cuda-graph"
                 checked={parsedFlags.sglangDisableCudaGraph}
-                onCheckedChange={(checked) =>
-                  onUpdateEngineExtraArgs(
-                    "sglang",
-                    updateExtraBoolFlag("sglang", extraSglangArgs, "--disable-cuda-graph", checked)
-                  )
-                }
+                onCheckedChange={(checked) => {
+                  let next = updateExtraBoolFlag("sglang", extraSglangArgs, "--disable-cuda-graph", false);
+                  next = updateExtraBoolFlag("sglang", next, "--disable-decode-cuda-graph", checked);
+                  next = updateExtraBoolFlag("sglang", next, "--disable-prefill-cuda-graph", checked);
+                  onUpdateEngineExtraArgs("sglang", next);
+                }}
               />
               <FlagSwitchCard
                 id="sglang-trust-remote"

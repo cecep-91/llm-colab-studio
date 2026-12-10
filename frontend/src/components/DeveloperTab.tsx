@@ -99,6 +99,9 @@ export function DeveloperTab({
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [logSource, setLogSource] = useState<"bootstrap" | "engine">("bootstrap");
+  const [liveStream, setLiveStream] = useState(true);
+  const [streamStatus, setStreamStatus] = useState<"off" | "connecting" | "streaming" | "fallback">("off");
+  const [streamLines, setStreamLines] = useState<string[] | null>(null);
   const [logAutoScroll, setLogAutoScroll] = useState(true);
   const logPreRef = useRef<HTMLPreElement | null>(null);
 
@@ -146,10 +149,65 @@ export function DeveloperTab({
     return () => window.clearInterval(id);
   }, [autoRefresh, fetchDevState]);
 
+  useEffect(() => {
+    setStreamLines(null);
+    if (!activeSession || !liveStream) {
+      setStreamStatus("off");
+      return;
+    }
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const connectLogs = () => {
+      if (cancelled) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${proto}//${window.location.host}/api/dev/logs?source=${encodeURIComponent(logSource)}`;
+      setStreamStatus("connecting");
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const msg = JSON.parse(String(event.data || "{}"));
+          if (msg.type === "reset") {
+            setStreamLines([""]);
+          } else if (msg.type === "chunk" && typeof msg.data === "string") {
+            setStreamStatus("streaming");
+            setStreamLines((prev) => appendTerminalChunk(prev ?? [""], msg.data));
+          } else if (msg.type === "status") {
+            if (msg.status === "streaming") setStreamStatus("streaming");
+            else if (msg.status === "connecting") setStreamStatus("connecting");
+            else if (msg.status === "fallback") setStreamStatus("fallback");
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+      ws.onerror = () => {
+        if (!cancelled) setStreamStatus("fallback");
+      };
+      ws.onclose = () => {
+        if (cancelled) return;
+        setStreamStatus("fallback");
+        retryTimer = window.setTimeout(connectLogs, 5000);
+      };
+    };
+
+    connectLogs();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+    };
+  }, [activeSession, liveStream, logSource]);
+
   const activeLogText = useMemo(() => {
+    if (streamLines !== null) return streamLines.join("\n");
     if (!dev) return snapshot.state.remote.log_tail || "";
     return logSource === "engine" ? dev.engine_log_tail : dev.log_tail;
-  }, [dev, logSource, snapshot.state.remote.log_tail]);
+  }, [dev, logSource, snapshot.state.remote.log_tail, streamLines]);
 
   useEffect(() => {
     if (!logAutoScroll || !logPreRef.current) return;
@@ -565,6 +623,16 @@ export function DeveloperTab({
             <div className="flex flex-wrap items-center gap-2">
               <ScrollText className="size-4 text-muted-foreground shrink-0" />
               <CardTitle>Raw Colab Run Logs</CardTitle>
+              <Badge
+                variant={streamStatus === "streaming" ? "success" : streamStatus === "connecting" ? "warning" : "outline"}
+                className="font-mono text-[10px]"
+              >
+                {streamStatus === "streaming"
+                  ? "Live SSH"
+                  : streamStatus === "connecting"
+                  ? "Connecting"
+                  : "Snapshot"}
+              </Badge>
               <Badge variant="outline" className="font-mono text-[10px]">
                 {logSource === "engine"
                   ? formatBytes(dev?.engine_log_size_bytes ?? 0)
@@ -598,6 +666,10 @@ export function DeveloperTab({
                 polystrata-engine.log
               </button>
             </div>
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+              <span>Live</span>
+              <Switch checked={liveStream} onCheckedChange={setLiveStream} aria-label="Stream remote logs live over SSH" />
+            </label>
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
               <span>Follow</span>
               <Switch checked={logAutoScroll} onCheckedChange={setLogAutoScroll} aria-label="Auto scroll remote logs" />

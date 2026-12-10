@@ -143,6 +143,11 @@ _active_ssh_lock = threading.Lock()
 _active_ssh_count = 0
 _MAX_CONCURRENT_SSH = 2
 _DEV_SSH_IDLE_TIMEOUT_SEC = 1200.0
+_dev_logs_limiter = SlidingWindowLimiter(max_attempts=30, window_sec=60.0)
+_active_log_streams_lock = threading.Lock()
+_active_log_streams_count = 0
+_MAX_CONCURRENT_LOG_STREAMS = 2
+_DEV_LOG_STREAM_MAX_SEC = 1800.0
 _HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 
@@ -1024,6 +1029,9 @@ async def api_deploy(
         **deploy_kwargs,
     )
     if started:
+        mark_queued = getattr(ctrl, "mark_deploy_queued", None)
+        if callable(mark_queued):
+            mark_queued(reset_failures=True)
         await _audit(user.email, "deploy_vllm", f"force={payload.force_restart}")
     return {
         "ok": True,
@@ -1518,6 +1526,108 @@ async def api_dev_ssh(websocket: WebSocket):
                     await asyncio.to_thread(proc.wait, 1.0)
         with _active_ssh_lock:
             _active_ssh_count = max(0, _active_ssh_count - 1)
+
+
+@app.websocket("/api/dev/logs")
+async def api_dev_logs(websocket: WebSocket):
+    global _active_log_streams_count
+    if not _ws_origin_allowed(websocket):
+        await websocket.close(code=4403, reason="Cross-origin WebSocket blocked")
+        return
+    user = await _authenticate_ws_superuser(websocket)
+    if user is None:
+        await websocket.close(code=4401, reason="Unauthorized")
+        return
+    source = (websocket.query_params.get("source") or "bootstrap").strip().lower()
+    if source not in ("bootstrap", "engine"):
+        await websocket.close(code=4400, reason="Invalid log source")
+        return
+    peer_ip = websocket.client.host if websocket.client else "unknown"
+    if not _dev_logs_limiter.allow(f"{user.id}:{peer_ip}"):
+        await websocket.close(code=4429, reason="Too many live log streams")
+        return
+
+    with _active_log_streams_lock:
+        if _active_log_streams_count >= _MAX_CONCURRENT_LOG_STREAMS:
+            await websocket.close(code=4429, reason="Maximum concurrent log streams reached")
+            return
+        _active_log_streams_count += 1
+
+    proc: asyncio.subprocess.Process | None = None
+    await websocket.accept()
+    try:
+        ctrl = get_controller()
+        await websocket.send_text(json.dumps({"type": "status", "status": "connecting", "source": source}))
+        try:
+            ssh_cmd, ssh_env, sess_name = await asyncio.to_thread(ctrl.build_log_stream_ssh_command, source)
+        except Exception as exc:
+            await websocket.send_text(json.dumps({"type": "status", "status": "fallback", "source": source, "detail": ctrl._scrub_secrets(str(exc))}))
+            await websocket.close(code=1011)
+            return
+
+        proc = await asyncio.create_subprocess_exec(
+            *ssh_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=ssh_env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        await websocket.send_text(json.dumps({"type": "status", "status": "streaming", "session": sess_name, "source": source}))
+
+        async def _pump_log_stdout() -> None:
+            assert proc is not None and proc.stdout is not None
+            sent_reset = False
+            while True:
+                chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=_DEV_LOG_STREAM_MAX_SEC)
+                if not chunk:
+                    break
+                text = ctrl._scrub_secrets(chunk.decode("utf-8", errors="replace"))
+                if text:
+                    if not sent_reset:
+                        await websocket.send_text(json.dumps({"type": "reset", "source": source}))
+                        sent_reset = True
+                    await websocket.send_text(json.dumps({"type": "chunk", "source": source, "data": text}))
+
+        async def _watch_client_close() -> None:
+            while True:
+                await asyncio.wait_for(websocket.receive_text(), timeout=_DEV_LOG_STREAM_MAX_SEC)
+
+        out_task = asyncio.create_task(_pump_log_stdout())
+        in_task = asyncio.create_task(_watch_client_close())
+        done, pending = await asyncio.wait({out_task, in_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        for task in done:
+            with suppress(WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
+                task.result()
+        if out_task in done and proc.returncode not in (None, 0) and proc.stderr is not None:
+            err_raw = await asyncio.wait_for(proc.stderr.read(512), timeout=1.0)
+            detail = ctrl._scrub_secrets(err_raw.decode("utf-8", errors="replace").strip())
+            with suppress(Exception):
+                await websocket.send_text(json.dumps({"type": "status", "status": "fallback", "source": source, "detail": detail or "Log stream ended."}))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if proc is not None and proc.returncode is None:
+            with suppress(OSError):
+                pgid = os.getpgid(proc.pid)
+                if pgid != os.getpgid(os.getpid()):
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                with suppress(OSError):
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                with suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        with _active_log_streams_lock:
+            _active_log_streams_count = max(0, _active_log_streams_count - 1)
         if sess_name:
             with suppress(Exception):
                 await _audit(user.email, "dev_ssh_close", f"session={sess_name} ip={peer_ip}")

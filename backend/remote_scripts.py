@@ -107,9 +107,16 @@ def _download_verified_archive(url, expected_prefix, expected_sha256, dest_path,
         url,
         headers={"User-Agent": "llm-colab-studio-bootstrap/1.0"},
     )
+    import sys as _sys, time as _time
     dl_bytes = 0
+    last_log_bytes = 0
+    last_log_ts = _time.monotonic()
     hasher = hashlib.sha256()
     with urllib.request.urlopen(dl_req, timeout=180) as dl_resp, open(dest_path, "wb") as out_f:
+        try:
+            total_bytes = int(dl_resp.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            total_bytes = 0
         while True:
             chunk = dl_resp.read(1024 * 1024)
             if not chunk:
@@ -119,6 +126,17 @@ def _download_verified_archive(url, expected_prefix, expected_sha256, dest_path,
                 raise RuntimeError("Release archive exceeded size cap.")
             hasher.update(chunk)
             out_f.write(chunk)
+            now_ts = _time.monotonic()
+            if (dl_bytes - last_log_bytes) >= 64 * 1024 * 1024 or (now_ts - last_log_ts) >= 15.0:
+                mib = dl_bytes / (1024 * 1024)
+                if total_bytes > 0:
+                    tot_mib = total_bytes / (1024 * 1024)
+                    _sys.stdout.write(f"[bootstrap] Download progress: {mib:.0f} / {tot_mib:.0f} MiB ({100.0 * dl_bytes / total_bytes:.0f}%)\n")
+                else:
+                    _sys.stdout.write(f"[bootstrap] Download progress: {mib:.0f} MiB\n")
+                _sys.stdout.flush()
+                last_log_bytes = dl_bytes
+                last_log_ts = now_ts
     actual_sha256 = hasher.hexdigest().lower()
     if not hmac.compare_digest(actual_sha256, str(expected_sha256).lower()):
         if os.path.exists(dest_path):
@@ -710,7 +728,10 @@ for entry in os.listdir("/proc"):
             "vllm serve",
             "vllm.entrypoints",
             "sglang.launch_server",
+            ".sglang-exec.py",
             "llama-server",
+            ".vllm-bootstrap.py",
+            ".sglang-bootstrap.py",
             ".llama-bootstrap.py",
             ".polystrata-bootstrap.py",
             "serve/server.py",
@@ -769,47 +790,57 @@ def build_remote_vllm_launch_code(
             "force_restart": force_restart,
         }
     )
-    return f"""
-import json, os, re, shutil, signal, subprocess, time, urllib.error, urllib.request
+    return _build_detached_launcher_code(
+        payload=payload,
+        api_key_env_var="VLLM_API_KEY",
+        require_nonempty_api_key=False,
+        runner_path="/content/.vllm-bootstrap.py",
+        cfg_path="/content/.vllm-bootstrap.json",
+        engine_label="vLLM",
+        runner_code=_build_vllm_bootstrap_runner(),
+    )
 
-cfg = json.loads({payload!r})
-env = None
-cmd = []
-_hf_tok = ""
-_vllm_key = ""
 
-{_REMOTE_PID_HELPERS}
+def _build_vllm_bootstrap_runner() -> str:
+    body = r"""
+import json, os, re, shutil, subprocess, sys, traceback, urllib.error, urllib.request
 
-{_REMOTE_KILL_HELPER}
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
 
-{_REMOTE_LOG_ROTATE_HELPER}
+__HELPERS__
 
-{_REMOTE_SAFE_JSON_FETCH_HELPER}
+def _clear_own_pidfiles():
+    me = str(os.getpid())
+    for pf in ("/content/vllm.pid", "/content/engine.pid"):
+        try:
+            if os.path.exists(pf) and open(pf, "r", encoding="utf-8").read().strip() == me:
+                os.remove(pf)
+        except Exception:
+            pass
 
-try:
-{_REMOTE_PREFLIGHT_RESTART}
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
+def main():
+    with open(sys.argv[1], "r", encoding="utf-8") as cf:
+        cfg = json.load(cf)
     env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    if _vllm_key:
-        env["VLLM_API_KEY"] = _vllm_key
+    hf_tok = str(env.get("HF_TOKEN", "") or "")
+    lf = sys.stdout
 
     extra_tokens = list(cfg["extra_tokens"])
     has_explicit_quant = "--quantization" in extra_tokens or "--dtype" in extra_tokens
     has_prebaked_quant = has_explicit_quant
     is_qwen4 = "qwen4" in cfg["model"].lower()
     try:
-        hdrs = {{"Authorization": "Bearer " + _hf_tok}} if _hf_tok else {{}}
+        hdrs = {"Authorization": "Bearer " + hf_tok} if hf_tok else {}
         remote_cfg = _fetch_bounded_json(
             "https://huggingface.co/" + cfg["model"] + "/raw/main/config.json",
             headers=hdrs,
             timeout=12,
             max_bytes=1024 * 1024,
         )
-        hdrs = {{}}
+        hdrs = {}
         if isinstance(remote_cfg, dict):
             if not has_prebaked_quant:
                 has_prebaked_quant = bool(remote_cfg.get("quantization_config"))
@@ -831,7 +862,7 @@ try:
         try:
             chk = subprocess.run(
                 [py_exe, "-c", "import vllm.model_executor.models.registry as r; import inspect; src=inspect.getsource(r); raise SystemExit(0 if 'Qwen4MoeForConditionalGeneration' in src else 1)"],
-                capture_output=True, text=True, timeout=20, shell=False
+                capture_output=True, text=True, timeout=20, shell=False,
             )
             return chk.returncode == 0
         except Exception:
@@ -842,21 +873,20 @@ try:
         if os.path.exists(venv_vllm) and _vllm_supports_qwen4(venv_py):
             vllm_bin = venv_vllm
         else:
-            with open("/content/vllm.log", "a") as lf:
-                lf.write("[bootstrap] Installing vLLM nightly (Qwen4 support) into isolated Python 3.12 venv (/opt/vllm-venv)...\\n")
-                lf.flush()
-                if not shutil.which("uv"):
-                    subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
-                if not os.path.exists(venv_py):
-                    subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
-                subprocess.check_call(
-                    [
-                        "uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U",
-                        "vllm", "tiktoken", "--torch-backend=auto",
-                        "--extra-index-url", "https://wheels.vllm.ai/nightly",
-                    ],
-                    stdout=lf, stderr=lf, shell=False,
-                )
+            lf.write("[bootstrap] Installing vLLM nightly (Qwen4 support) into isolated Python 3.12 venv (/opt/vllm-venv)...\n")
+            lf.flush()
+            if not shutil.which("uv"):
+                subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, env=env, shell=False)
+            if not os.path.exists(venv_py):
+                subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, env=env, shell=False)
+            subprocess.check_call(
+                [
+                    "uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U",
+                    "vllm", "tiktoken", "--torch-backend=auto",
+                    "--extra-index-url", "https://wheels.vllm.ai/nightly",
+                ],
+                stdout=lf, stderr=lf, env=env, shell=False,
+            )
             vllm_bin = venv_vllm
         env["VLLM_ENGINE_READY_TIMEOUT_S"] = "1800"
     else:
@@ -865,17 +895,16 @@ try:
         elif shutil.which("vllm"):
             vllm_bin = shutil.which("vllm")
         else:
-            with open("/content/vllm.log", "a") as lf:
-                lf.write("[bootstrap] Installing vLLM into isolated Python 3.12 venv (/opt/vllm-venv)...\\n")
-                lf.flush()
-                if not shutil.which("uv"):
-                    subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
-                if not os.path.exists(venv_py):
-                    subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
-                subprocess.check_call(
-                    ["uv", "pip", "install", "--python", venv_py, "-U", "vllm", "tiktoken"],
-                    stdout=lf, stderr=lf, shell=False,
-                )
+            lf.write("[bootstrap] Installing vLLM into isolated Python 3.12 venv (/opt/vllm-venv)...\n")
+            lf.flush()
+            if not shutil.which("uv"):
+                subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, env=env, shell=False)
+            if not os.path.exists(venv_py):
+                subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, env=env, shell=False)
+            subprocess.check_call(
+                ["uv", "pip", "install", "--python", venv_py, "-U", "vllm", "tiktoken"],
+                stdout=lf, stderr=lf, env=env, shell=False,
+            )
             vllm_bin = venv_vllm
 
     venv_bin_dir = os.path.dirname(vllm_bin) if vllm_bin else (venv_dir + "/bin")
@@ -888,7 +917,7 @@ try:
         env["CUDA_HOME"] = "/usr/local/cuda"
 
     def _parse_ver_pair(raw_text):
-        m = re.search(r"(\\d+)\\.(\\d+)", str(raw_text or ""))
+        m = re.search(r"(\d+)\.(\d+)", str(raw_text or ""))
         return (int(m.group(1)), int(m.group(2))) if m else None
 
     def _detect_cuda_ptx_mismatch(py_exe):
@@ -897,7 +926,7 @@ try:
         torch_ver = None
         try:
             smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=8, shell=False)
-            m = re.search(r"CUDA Version:\\s*(\\d+)\\.(\\d+)", smi.stdout or "")
+            m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", smi.stdout or "")
             if m:
                 driver_ver = (int(m.group(1)), int(m.group(2)))
         except Exception:
@@ -943,38 +972,32 @@ try:
             cmd.extend(["--mm-encoder-attn-backend", "TORCH_SDPA"])
             ptx_mismatch_notes.append(
                 "[bootstrap] Detected host driver CUDA " + drv_label + " < vLLM wheel CUDA " + whl_label
-                + " on " + cc_label + "; setting --mm-encoder-attn-backend TORCH_SDPA to avoid FA2 PTX mismatch.\\n"
+                + " on " + cc_label + "; setting --mm-encoder-attn-backend TORCH_SDPA to avoid FA2 PTX mismatch.\n"
             )
         if not is_qwen4 and "--attention-backend" not in cmd:
             cmd.extend(["--attention-backend", "TRITON_ATTN"])
             ptx_mismatch_notes.append(
                 "[bootstrap] Detected host driver CUDA " + drv_label + " < vLLM wheel CUDA " + whl_label
-                + " on " + cc_label + "; setting --attention-backend TRITON_ATTN to avoid FA2 PTX mismatch.\\n"
+                + " on " + cc_label + "; setting --attention-backend TRITON_ATTN to avoid FA2 PTX mismatch.\n"
             )
 
-    with open("/content/vllm.log", "a") as lf:
-        for note in ptx_mismatch_notes:
-            lf.write(note)
-        lf.write("[bootstrap] Launching vllm alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(cmd) + "\\n")
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("VLLM_API_KEY", None)
-    cmd = []
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, _hf_tok, _vllm_key
-    for _k in ("cmd", "hdrs", "req"):
-        globals().pop(_k, None)
+    for note in ptx_mismatch_notes:
+        lf.write(note)
+    lf.write("[bootstrap] Launching vllm alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(cmd) + "\n")
+    lf.flush()
+    os.execvpe(cmd[0], cmd, env)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as exc:
+        sys.stderr.write("[bootstrap] FATAL vLLM bootstrap error: " + str(exc) + "\n")
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        _clear_own_pidfiles()
+        raise SystemExit(1)
 """.strip()
+    return body.replace("__HELPERS__", _REMOTE_SAFE_JSON_FETCH_HELPER)
 
 
 def build_remote_sglang_launch_code(
@@ -1014,44 +1037,54 @@ def build_remote_sglang_launch_code(
             "qwen4_commit": SGLANG_QWEN4_PR_COMMIT,
         }
     )
-    return f"""
-import json, os, re, shutil, signal, subprocess, time, urllib.error, urllib.request
+    return _build_detached_launcher_code(
+        payload=payload,
+        api_key_env_var="SGLANG_API_KEY",
+        require_nonempty_api_key=False,
+        runner_path="/content/.sglang-bootstrap.py",
+        cfg_path="/content/.sglang-bootstrap.json",
+        engine_label="SGLang",
+        runner_code=_build_sglang_bootstrap_runner(),
+    )
 
-cfg = json.loads({payload!r})
-env = None
-cmd = []
-_hf_tok = ""
-_vllm_key = ""
 
-{_REMOTE_PID_HELPERS}
+def _build_sglang_bootstrap_runner() -> str:
+    body = r"""
+import json, os, shutil, subprocess, sys, traceback, urllib.error, urllib.request
 
-{_REMOTE_KILL_HELPER}
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
 
-{_REMOTE_LOG_ROTATE_HELPER}
+__HELPERS__
 
-{_REMOTE_SAFE_JSON_FETCH_HELPER}
+def _clear_own_pidfiles():
+    me = str(os.getpid())
+    for pf in ("/content/vllm.pid", "/content/engine.pid"):
+        try:
+            if os.path.exists(pf) and open(pf, "r", encoding="utf-8").read().strip() == me:
+                os.remove(pf)
+        except Exception:
+            pass
 
-try:
-{_REMOTE_PREFLIGHT_RESTART}
-
-    _hf_tok = str(cfg.pop("hf_token", "") or "")
-    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")
+def main():
+    with open(sys.argv[1], "r", encoding="utf-8") as cf:
+        cfg = json.load(cf)
     env = os.environ.copy()
-    if _hf_tok:
-        env["HF_TOKEN"] = _hf_tok
-    if _vllm_key:
-        env["SGLANG_API_KEY"] = _vllm_key
+    hf_tok = str(env.get("HF_TOKEN", "") or "")
+    lf = sys.stdout
 
     is_qwen4 = "qwen4" in cfg["model"].lower()
     try:
-        hdrs = {{"Authorization": "Bearer " + _hf_tok}} if _hf_tok else {{}}
+        hdrs = {"Authorization": "Bearer " + hf_tok} if hf_tok else {}
         remote_cfg = _fetch_bounded_json(
             "https://huggingface.co/" + cfg["model"] + "/raw/main/config.json",
             headers=hdrs,
             timeout=12,
             max_bytes=1024 * 1024,
         )
-        hdrs = {{}}
+        hdrs = {}
         if isinstance(remote_cfg, dict):
             archs = remote_cfg.get("architectures") or []
             mtype = str(remote_cfg.get("model_type") or "").lower()
@@ -1062,6 +1095,7 @@ try:
 
     venv_dir = "/opt/sglang-venv"
     venv_py = venv_dir + "/bin/python"
+    venv_bin_dir = venv_dir + "/bin"
 
     def _has_sglang(py_exe):
         if not os.path.exists(py_exe):
@@ -1086,77 +1120,131 @@ try:
             return False
 
     if not _has_sglang(venv_py):
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Installing SGLang into isolated Python 3.12 venv (/opt/sglang-venv)...\\n")
-            lf.flush()
-            if not shutil.which("uv"):
-                subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, shell=False)
-            if not os.path.exists(venv_py):
-                subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, shell=False)
-            subprocess.check_call(
-                ["uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U", "sglang[all]", "tiktoken"],
-                stdout=lf, stderr=lf, shell=False,
-            )
+        lf.write("[bootstrap] Installing SGLang into isolated Python 3.12 venv (/opt/sglang-venv)...\n")
+        lf.flush()
+        if not shutil.which("uv"):
+            subprocess.check_call(["pip", "install", "-qU", "uv"], stdout=lf, stderr=lf, env=env, shell=False)
+        if not os.path.exists(venv_py):
+            subprocess.check_call(["uv", "venv", "--python", "3.12", venv_dir], stdout=lf, stderr=lf, env=env, shell=False)
+        subprocess.check_call(
+            ["uv", "pip", "install", "--python", venv_py, "--prerelease=allow", "-U", "sglang[all]", "tiktoken", "ninja"],
+            stdout=lf, stderr=lf, env=env, shell=False,
+        )
 
     if is_qwen4 and not _sglang_has_qwen4(venv_py):
         pinned_sha = str(cfg["qwen4_commit"])
-        with open("/content/vllm.log", "a") as lf:
-            lf.write("[bootstrap] Applying pinned SGLang Qwen4 overlay (commit " + pinned_sha[:12] + ")...\\n")
-            lf.flush()
-            q4_repo = "/opt/sglang-qwen4"
-            if not os.path.isdir(q4_repo + "/.git"):
-                os.makedirs(q4_repo, exist_ok=True)
-                subprocess.check_call(["git", "init", q4_repo], stdout=lf, stderr=lf, shell=False)
-                subprocess.check_call(
-                    ["git", "-C", q4_repo, "remote", "add", "origin", "https://github.com/sgl-project/sglang.git"],
-                    stdout=lf, stderr=lf, shell=False,
-                )
+        lf.write("[bootstrap] Applying pinned SGLang Qwen4 overlay (commit " + pinned_sha[:12] + ")...\n")
+        lf.flush()
+        q4_repo = "/opt/sglang-qwen4"
+        if not os.path.isdir(q4_repo + "/.git"):
+            os.makedirs(q4_repo, exist_ok=True)
+            subprocess.check_call(["git", "init", q4_repo], stdout=lf, stderr=lf, env=env, shell=False)
             subprocess.check_call(
-                ["git", "-C", q4_repo, "fetch", "--depth", "1", "origin", pinned_sha],
-                stdout=lf, stderr=lf, shell=False,
+                ["git", "-C", q4_repo, "remote", "add", "origin", "https://github.com/sgl-project/sglang.git"],
+                stdout=lf, stderr=lf, env=env, shell=False,
             )
-            fetched_sha = subprocess.check_output(
-                ["git", "-C", q4_repo, "rev-parse", "FETCH_HEAD"],
-                text=True, shell=False,
-            ).strip()
-            if fetched_sha != pinned_sha:
-                raise RuntimeError("SGLang Qwen4 commit verification failed: " + fetched_sha)
-            subprocess.check_call(
-                ["git", "-C", q4_repo, "checkout", "--detach", pinned_sha],
-                stdout=lf, stderr=lf, shell=False,
-            )
-            subprocess.check_call(
-                ["uv", "pip", "install", "--python", venv_py, "--no-deps", "--no-build-isolation", "-e", q4_repo + "/python"],
-                stdout=lf, stderr=lf, shell=False,
-            )
+        subprocess.check_call(
+            ["git", "-C", q4_repo, "fetch", "--depth", "1", "origin", pinned_sha],
+            stdout=lf, stderr=lf, env=env, shell=False,
+        )
+        fetched_sha = subprocess.check_output(
+            ["git", "-C", q4_repo, "rev-parse", "FETCH_HEAD"],
+            text=True, shell=False,
+        ).strip()
+        if fetched_sha != pinned_sha:
+            raise RuntimeError("SGLang Qwen4 commit verification failed: " + fetched_sha)
+        subprocess.check_call(
+            ["git", "-C", q4_repo, "checkout", "--detach", pinned_sha],
+            stdout=lf, stderr=lf, env=env, shell=False,
+        )
+        subprocess.check_call(
+            ["uv", "pip", "install", "--python", venv_py, "--no-deps", "--no-build-isolation", "-e", q4_repo + "/python"],
+            stdout=lf, stderr=lf, env=env, shell=False,
+        )
+
+    # Expose venv executables (notably ninja for FlashInfer JIT) and CUDA toolkit on PATH
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for extra_bin in ("/usr/local/cuda/bin", venv_bin_dir):
+        if extra_bin and os.path.isdir(extra_bin) and extra_bin not in path_parts:
+            path_parts.insert(0, extra_bin)
+    env["PATH"] = os.pathsep.join(path_parts)
+    if not env.get("CUDA_HOME") and os.path.isdir("/usr/local/cuda"):
+        env["CUDA_HOME"] = "/usr/local/cuda"
 
     safe_cmd = list(cfg["cmd_argv"])
     if safe_cmd and safe_cmd[0] == "python3":
         safe_cmd[0] = venv_py
-    cmd = list(safe_cmd)
 
-    with open("/content/vllm.log", "a") as lf:
-        lf.write("[bootstrap] Launching sglang alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\\n")
-        lf.flush()
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf, env=env, start_new_session=True, shell=False)
-        open("/content/vllm.pid", "w").write(str(proc.pid))
-        open("/content/engine.pid", "w").write(str(proc.pid))
-        print("LAUNCHED_PID:" + str(proc.pid))
-finally:
-    if isinstance(cfg, dict):
-        cfg.pop("hf_token", None)
-        cfg.pop("vllm_api_key", None)
-    if isinstance(env, dict):
-        env.pop("HF_TOKEN", None)
-        env.pop("SGLANG_API_KEY", None)
-        env.pop("VLLM_API_KEY", None)
-    cmd = []
-    _hf_tok = ""
-    _vllm_key = ""
-    del cfg, env, cmd, _hf_tok, _vllm_key
-    for _k in ("api", "hdrs", "rel_req", "req"):
-        globals().pop(_k, None)
+    # SGLang 1.0+ replaced --disable-cuda-graph with separate decode/prefill flags
+    if "--disable-cuda-graph" in safe_cmd:
+        try:
+            chk = subprocess.run(
+                [venv_py, "-c", "import importlib.metadata as m, re; hit = re.match(r'(\\d+)', m.version('sglang')); raise SystemExit(0 if (hit and int(hit.group(1)) >= 1) else 1)"],
+                capture_output=True, text=True, env=env, timeout=20, shell=False,
+            )
+            if chk.returncode == 0:
+                translated = []
+                for tok in safe_cmd:
+                    if tok == "--disable-cuda-graph":
+                        if "--disable-decode-cuda-graph" not in translated and "--disable-decode-cuda-graph" not in safe_cmd:
+                            translated.append("--disable-decode-cuda-graph")
+                        if "--disable-prefill-cuda-graph" not in translated and "--disable-prefill-cuda-graph" not in safe_cmd:
+                            translated.append("--disable-prefill-cuda-graph")
+                    else:
+                        translated.append(tok)
+                safe_cmd = translated
+                lf.write("[bootstrap] Translated legacy --disable-cuda-graph to --disable-decode-cuda-graph --disable-prefill-cuda-graph for SGLang 1.0+.\n")
+        except Exception:
+            pass
+
+    # SGLang 1.0 does not auto-read SGLANG_API_KEY into server_args.api_key; load it in-process
+    # from the environment so bearer auth is enforced without placing the secret in /proc/pid/cmdline or on disk.
+    if len(safe_cmd) >= 3 and safe_cmd[1:3] == ["-m", "sglang.launch_server"] and (env.get("SGLANG_API_KEY") or "").strip():
+        exec_wrapper = "/content/.sglang-exec.py"
+        wrapper_src = (
+            "import os, sys\n"
+            "import sglang.launch_server as _ls\n"
+            "from sglang.srt.server_args import prepare_server_args\n"
+            "from sglang.srt.utils import kill_process_tree\n"
+            "from sglang.srt.utils.log_utils import suppress_noisy_warnings\n"
+            "if __name__ == '__main__':\n"
+            "    suppress_noisy_warnings()\n"
+            "    if hasattr(_ls, 'load_plugins'):\n"
+            "        _ls.load_plugins()\n"
+            "    _args = prepare_server_args(sys.argv[1:])\n"
+            "    _k = (os.environ.get('SGLANG_API_KEY') or '').strip()\n"
+            "    if _k and not getattr(_args, 'api_key', None):\n"
+            "        _args.api_key = _k\n"
+            "    del _k\n"
+            "    try:\n"
+            "        _ls.run_server(_args)\n"
+            "    finally:\n"
+            "        kill_process_tree(os.getpid(), include_parent=False)\n"
+        )
+        tmp_wrap = exec_wrapper + ".tmp"
+        fd_w = os.open(tmp_wrap, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd_w, "w", encoding="utf-8") as wf:
+            wf.write(wrapper_src)
+        os.replace(tmp_wrap, exec_wrapper)
+        exec_cmd = [safe_cmd[0], exec_wrapper] + safe_cmd[3:]
+    else:
+        exec_cmd = safe_cmd
+
+    lf.write("[bootstrap] Launching sglang alias=" + cfg["served_name"] + " seqs=" + str(cfg["max_num_seqs"]) + ": " + " ".join(safe_cmd) + "\n")
+    lf.flush()
+    os.execvpe(exec_cmd[0], exec_cmd, env)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as exc:
+        sys.stderr.write("[bootstrap] FATAL SGLang bootstrap error: " + str(exc) + "\n")
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        _clear_own_pidfiles()
+        raise SystemExit(1)
 """.strip()
+    return body.replace("__HELPERS__", _REMOTE_SAFE_JSON_FETCH_HELPER)
 
 def _build_detached_launcher_code(
     *,
@@ -1204,6 +1292,10 @@ def _build_detached_launcher_code(
         '    _vllm_key = str(cfg.pop("vllm_api_key", "") or "")\n'
         "    env = os.environ.copy()\n"
         '    env["PYTHONUNBUFFERED"] = "1"\n'
+        '    env.setdefault("TQDM_MININTERVAL", "1")\n'
+        '    env.setdefault("UV_HTTP_TIMEOUT", "60")\n'
+        '    env.setdefault("UV_HTTP_RETRIES", "5")\n'
+        '    env.setdefault("UV_CONCURRENT_DOWNLOADS", "2")\n'
         "    if _hf_tok:\n"
         '        env["HF_TOKEN"] = _hf_tok\n'
         f"{key_setup}\n\n"
@@ -1238,7 +1330,7 @@ def _build_detached_launcher_code(
         "    cmd = []\n"
         '    _hf_tok = ""\n'
         '    _vllm_key = ""\n'
-        "    del cfg, env, cmd, _hf_tok, _vllm_key\n"
+        "    del cfg, env, _hf_tok, _vllm_key, cmd\n"
     ).strip()
 
 
@@ -1641,17 +1733,24 @@ def main():
         )
 
     model_key_hash = hashlib.sha256((cfg["model"] + "::" + local_gguf_path).encode("utf-8")).hexdigest()[:12]
-    tok_dir = "/content/polystrata-tok-" + model_key_hash
-    if not os.path.isfile(os.path.join(tok_dir, "vocab.json")):
-        os.makedirs(tok_dir, exist_ok=True)
+    tok_root = "/content/polystrata-tok-" + model_key_hash
+    tok_nested = os.path.join(tok_root, "tokenizer")
+    if not os.path.isfile(os.path.join(tok_nested, "vocab.json")) and not os.path.isfile(os.path.join(tok_root, "vocab.json")):
+        os.makedirs(tok_root, exist_ok=True)
         lf.write("[bootstrap] Extracting tokenizer pack from GGUF metadata...\n")
         lf.flush()
         subprocess.check_call(
-            [venv_py, os.path.join(tools_dir, "strata_tokenizer.py"), "--gguf", local_gguf_path, "--out", tok_dir],
+            [venv_py, os.path.join(tools_dir, "strata_tokenizer.py"), "--gguf", local_gguf_path, "--out", tok_root],
             stdout=lf,
             stderr=lf,
             shell=False,
         )
+    if os.path.isfile(os.path.join(tok_nested, "vocab.json")):
+        tok_dir = tok_nested
+    elif os.path.isfile(os.path.join(tok_root, "vocab.json")):
+        tok_dir = tok_root
+    else:
+        raise RuntimeError("Tokenizer extraction completed without vocab.json under " + tok_root)
 
     raw_argv = list(cfg["cmd_argv"])
     extra_engine_args = []

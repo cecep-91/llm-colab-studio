@@ -530,8 +530,12 @@ export function OverviewTab({
                     disabled={busyAction !== null || !canLaunch}
                     onClick={onRestartEngine}
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Restart {engineMeta.short}
+                    {busyAction === "deploy" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    )}
+                    {busyAction === "deploy" ? `Restarting ${engineMeta.short}...` : `Restart ${engineMeta.short}`}
                   </Button>
                 </ActionTooltip>
                 <ActionTooltip
@@ -572,11 +576,15 @@ export function OverviewTab({
                 ) : null}
 
                 {hasSession ? (
-                  state.remote.vllm_alive ||
-                  state.phase === "bootstrapping_vllm" ||
-                  state.phase === "loading_model" ||
-                  state.phase === "stopping_engine" ||
                   busyAction === "deploy" ? (
+                    <Button disabled>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Starting {engineMeta.short}...
+                    </Button>
+                  ) : state.remote.vllm_alive ||
+                    state.phase === "bootstrapping_vllm" ||
+                    state.phase === "loading_model" ||
+                    state.phase === "stopping_engine" ? (
                     <ActionTooltip
                       content={`Cancel active ${engineMeta.short} startup and stop the model process without releasing your Colab GPU VM`}
                       wrap
@@ -625,8 +633,12 @@ export function OverviewTab({
                       disabled={busyAction !== null || !canLaunch}
                       onClick={() => onToggleAuto(true)}
                     >
-                      <Play className="h-3.5 w-3.5" />
-                      Launch Runtime
+                      {busyAction === "auto" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5" />
+                      )}
+                      {busyAction === "auto" ? "Launching..." : "Launch Runtime"}
                     </Button>
                   </ActionTooltip>
                 ) : null}

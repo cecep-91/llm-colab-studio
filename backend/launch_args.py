@@ -345,7 +345,17 @@ SGLANG_FLAG_SPECS: tuple[FlagSpec, ...] = (
     FlagSpec(
         "--disable-cuda-graph",
         "bool",
-        description="Disable CUDA graph capture.",
+        description="Disable CUDA graph capture (legacy flag; auto-translated for SGLang 1.0+).",
+    ),
+    FlagSpec(
+        "--disable-decode-cuda-graph",
+        "bool",
+        description="Disable decode CUDA graph capture (SGLang 1.0+).",
+    ),
+    FlagSpec(
+        "--disable-prefill-cuda-graph",
+        "bool",
+        description="Disable prefill CUDA graph capture (SGLang 1.0+).",
     ),
     FlagSpec(
         "--schedule-policy",

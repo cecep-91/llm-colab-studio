@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 import datetime
+import hashlib
 import ipaddress
 import json
 import logging
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -327,7 +329,9 @@ class ColabEngineController:
         self._session_start_cu: float | None = None
         self._last_active_ts: float | None = None
         self._consecutive_deploy_failures: int = 0
+        self._deploy_in_flight: bool = False
         self._deploy_pending_readiness: bool = False
+        self._last_kernel_exec_ts: float = 0.0
         self._dev_cli_trace: deque[dict[str, Any]] = deque(maxlen=60)
         self.reload_env(quiet=True)
         self._recompute_concurrency()
@@ -2562,12 +2566,21 @@ class ColabEngineController:
             t0 = time.monotonic()
             with self.lock:
                 start_auth_epoch = self._auth_epoch
-            cp = self._run_colab(
-                ["exec", "-s", session_name, "--timeout", "30"],
-                stdin_text=build_remote_probe_code(),
-                timeout=45,
-                raise_on_timeout=True,
-            )
+                last_kernel_ts = self._last_kernel_exec_ts
+            probe_code = build_remote_probe_code()
+            cp = None
+            if (time.monotonic() - last_kernel_ts) < 180.0:
+                cp = self._run_mux_python(session_name, probe_code, timeout=15, label="probe")
+            if cp is None:
+                cp = self._run_colab(
+                    ["exec", "-s", session_name, "--timeout", "30"],
+                    stdin_text=probe_code,
+                    timeout=45,
+                    raise_on_timeout=True,
+                )
+                if cp.returncode == 0:
+                    with self.lock:
+                        self._last_kernel_exec_ts = time.monotonic()
             elapsed_ms = int((time.monotonic() - t0) * 1000)
         except subprocess.TimeoutExpired:
             with self.lock:
@@ -2643,7 +2656,10 @@ class ColabEngineController:
                     }
                     self.state["telemetry_history"] = (self.state["telemetry_history"] + [point])[-60:]
                     now_ready = bool(data.get("vllm_ready"))
-                    if now_ready:
+                    deploy_preflight = self._deploy_in_flight and not self._deploy_pending_readiness
+                    if deploy_preflight:
+                        pass
+                    elif now_ready:
                         self.state["phase"] = "serving"
                         self.state["engine_stopped_by_user"] = False
                         self._consecutive_deploy_failures = 0
@@ -2845,6 +2861,7 @@ class ColabEngineController:
         """Stop the SSH tunnel process group cleanly (caller MUST hold self.tunnel_lock)."""
         with self.lock:
             proc = self.tunnel_proc
+            prev_sess = self._tunnel_bound_session
             self.tunnel_proc = None
             self._tunnel_bound_port = None
             self._tunnel_bound_session = None
@@ -2876,44 +2893,176 @@ class ColabEngineController:
             else:
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                     proc.wait(timeout=1)
+        if prev_sess:
+            with contextlib.suppress(OSError):
+                self._ssh_control_path(prev_sess).unlink()
         self._refresh_tunnel_status()
 
-    def build_interactive_ssh_command(self) -> tuple[list[str], dict[str, str], str]:
-        """Build a hardened OpenSSH PTY argv targeting only the active Colab runtime."""
+    _DEV_LOG_STREAM_COMMANDS: dict[str, str] = {
+        "bootstrap": "tail -n 250 -F /content/vllm.log 2>/dev/null",
+        "engine": "tail -n 250 -F /content/polystrata-engine.log 2>/dev/null",
+    }
+
+    def _ssh_control_path(self, session_name: str) -> Path:
+        digest = hashlib.sha256(session_name.encode("utf-8")).hexdigest()[:12]
+        candidate = self.state_dir / f"mux-{digest}.sock"
+        if len(str(candidate)) <= 96:
+            return candidate
+        return Path(tempfile.gettempdir()) / f"cs-mux-{os.getuid()}-{digest}.sock"
+
+    def _is_ssh_mux_ready(self, session_name: str) -> Path | None:
+        with self.lock:
+            proc = self.tunnel_proc
+            bound = self._tunnel_bound_session
+        if proc is None or proc.poll() is not None or bound != session_name:
+            return None
+        ctrl_path = self._ssh_control_path(session_name)
+        try:
+            if ctrl_path.is_socket():
+                return ctrl_path
+        except OSError:
+            return None
+        return None
+
+    def _run_mux_python(
+        self,
+        session_name: str,
+        code: str,
+        *,
+        timeout: int,
+        label: str,
+    ) -> subprocess.CompletedProcess[str] | None:
+        """Execute python code on stdin over the multiplexed SSH master socket if ready."""
+        mux_sock = self._is_ssh_mux_ready(session_name)
+        if mux_sock is None:
+            return None
+        cmd = [
+            "ssh",
+            "-T",
+            "-o", "ControlMaster=no",
+            "-o", f"ControlPath={mux_sock}",
+            "-o", "BatchMode=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "PermitLocalCommand=no",
+            "-o", "ConnectTimeout=6",
+            "-o", "LogLevel=ERROR",
+            "root@colab-runtime",
+            "python3 -",
+        ]
+        started = time.monotonic()
+        try:
+            cp = subprocess.run(
+                cmd,
+                input=code,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=self._build_subprocess_env(),
+                shell=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        entry = {
+            "ts": int(time.time()),
+            "args": ["ssh-mux", session_name, label],
+            "rc": cp.returncode,
+            "duration_ms": elapsed_ms,
+            "timed_out": False,
+            "detail": self._scrub_secrets((cp.stderr or "").strip()[:180]) if cp.returncode != 0 else "",
+        }
+        with self.lock:
+            self._dev_cli_trace.appendleft(entry)
+        if cp.returncode == 255:
+            return None
+        return cp
+
+    def _build_colab_ssh_command(
+        self,
+        *,
+        allocate_pty: bool,
+        remote_command: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str], str]:
+        """Build a hardened OpenSSH argv targeting only the active Colab runtime.
+
+        Reuses the active tunnel's OpenSSH ControlMaster socket whenever the tunnel
+        is alive so interactive shells and live log streams do not collide with
+        Google Colab's single-session ``colab ssh --proxy-mode`` limit (HTTP 429).
+        """
         with self.lock:
             sess = str(self.config["session_name"])
             colab_auth = self.env_vars.get("COLAB_AUTH", "")
             sessions = list(self.state.get("sessions") or [])
             active = next((s for s in sessions if s.get("name") == sess), None)
+            tun_proc = self.tunnel_proc
+            tun_sess = self._tunnel_bound_session
         if active is None:
             raise RuntimeError(f"No active Colab session named '{sess}' is running.")
-        key_path = self._ensure_tunnel_key()
-        kh_path, host_key_pinned = self._fetch_and_pin_ssh_host_key(sess)
-        strict_opt = "StrictHostKeyChecking=yes" if host_key_pinned else "StrictHostKeyChecking=accept-new"
-        auth_part = f" --auth={shlex.quote(colab_auth)}" if colab_auth in ("oauth2", "adc") else ""
-        proxy_cmd = (
-            f"{shlex.quote(self.colab_bin)}{auth_part} ssh --proxy-mode "
-            f"-s {shlex.quote(sess)} -i {shlex.quote(str(key_path))}"
-        )
-        ssh_cmd = [
-            "ssh",
-            "-tt",
-            "-o", f"ProxyCommand={proxy_cmd}",
-            "-o", "BatchMode=yes",
-            "-o", "ForwardAgent=no",
-            "-o", "PermitLocalCommand=no",
-            "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", "ServerAliveInterval=20",
-            "-o", "ServerAliveCountMax=3",
-            "-o", "IdentitiesOnly=yes",
-            "-o", strict_opt,
-            "-o", f"UserKnownHostsFile={kh_path}",
-            "-o", "LogLevel=ERROR",
-            "-i", str(key_path),
-            "root@colab-runtime",
-        ]
-        ssh_env = self._build_subprocess_env({"TERM": "xterm-256color"})
+
+        tty_flag = "-tt" if allocate_pty else "-T"
+        if tun_proc is not None and tun_proc.poll() is None and tun_sess == sess:
+            deadline = time.monotonic() + 6.0
+            mux_sock = self._is_ssh_mux_ready(sess)
+            while mux_sock is None and time.monotonic() < deadline and tun_proc.poll() is None:
+                time.sleep(0.25)
+                mux_sock = self._is_ssh_mux_ready(sess)
+            if mux_sock is None:
+                raise RuntimeError("SSH tunnel is still initializing its control socket; retry in a few seconds.")
+            ssh_cmd = [
+                "ssh",
+                tty_flag,
+                "-o", "ControlMaster=no",
+                "-o", f"ControlPath={mux_sock}",
+                "-o", "BatchMode=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "PermitLocalCommand=no",
+                "-o", "ServerAliveInterval=20",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "LogLevel=ERROR",
+                "root@colab-runtime",
+            ]
+        else:
+            key_path = self._ensure_tunnel_key()
+            kh_path, host_key_pinned = self._fetch_and_pin_ssh_host_key(sess)
+            strict_opt = "StrictHostKeyChecking=yes" if host_key_pinned else "StrictHostKeyChecking=accept-new"
+            auth_part = f" --auth={shlex.quote(colab_auth)}" if colab_auth in ("oauth2", "adc") else ""
+            proxy_cmd = (
+                f"{shlex.quote(self.colab_bin)}{auth_part} ssh --proxy-mode "
+                f"-s {shlex.quote(sess)} -i {shlex.quote(str(key_path))}"
+            )
+            ssh_cmd = [
+                "ssh",
+                tty_flag,
+                "-o", f"ProxyCommand={proxy_cmd}",
+                "-o", "BatchMode=yes",
+                "-o", "ForwardAgent=no",
+                "-o", "PermitLocalCommand=no",
+                "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=20",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "IdentitiesOnly=yes",
+                "-o", strict_opt,
+                "-o", f"UserKnownHostsFile={kh_path}",
+                "-o", "LogLevel=ERROR",
+                "-i", str(key_path),
+                "root@colab-runtime",
+            ]
+        if remote_command is not None:
+            ssh_cmd.append(remote_command)
+        ssh_env = self._build_subprocess_env(extra_env)
         return ssh_cmd, ssh_env, sess
+
+    def build_interactive_ssh_command(self) -> tuple[list[str], dict[str, str], str]:
+        """Build a hardened OpenSSH PTY argv targeting only the active Colab runtime."""
+        return self._build_colab_ssh_command(allocate_pty=True, extra_env={"TERM": "xterm-256color"})
+
+    def build_log_stream_ssh_command(self, source: str) -> tuple[list[str], dict[str, str], str]:
+        """Build a read-only OpenSSH tail -F argv for an allowlisted Colab log file."""
+        remote_cmd = self._DEV_LOG_STREAM_COMMANDS.get(source)
+        if remote_cmd is None:
+            raise ValueError("Unsupported log source; expected 'bootstrap' or 'engine'.")
+        return self._build_colab_ssh_command(allocate_pty=False, remote_command=remote_cmd)
 
     def get_dev_snapshot(self) -> dict[str, Any]:
         """Return scrubbed developer diagnostics, full log tails, processes, and Colab CLI traces."""
@@ -2999,6 +3148,9 @@ class ColabEngineController:
             kh_path, host_key_pinned = self._fetch_and_pin_ssh_host_key(sess)
             strict_opt = "StrictHostKeyChecking=yes" if host_key_pinned else "StrictHostKeyChecking=accept-new"
 
+            ctrl_path = self._ssh_control_path(sess)
+            with contextlib.suppress(OSError):
+                ctrl_path.unlink()
             auth_part = f" --auth={shlex.quote(colab_auth)}" if colab_auth in ("oauth2", "adc") else ""
             proxy_cmd = f"{shlex.quote(self.colab_bin)}{auth_part} ssh --proxy-mode -s {shlex.quote(sess)} -i {shlex.quote(str(key_path))}"
             ssh_cmd = ["ssh", "-N", "-T"]
@@ -3007,6 +3159,9 @@ class ColabEngineController:
                 ssh_cmd.extend(["-L", f"{bind_spec}:{port}:127.0.0.1:8000"])
             ssh_cmd.extend([
                 "-o", f"ProxyCommand={proxy_cmd}",
+                "-o", "ControlMaster=yes",
+                "-o", f"ControlPath={ctrl_path}",
+                "-o", "ControlPersist=no",
                 "-o", "BatchMode=yes",
                 "-o", "ForwardAgent=no",
                 "-o", "PermitLocalCommand=no",
@@ -3085,11 +3240,14 @@ class ColabEngineController:
                 self.log("No active Colab GPU session to stop model server on.", "warn")
                 return {"ok": True, "stopped": False, "gpu_kept": False}
 
-            cp = self._run_colab(
-                ["exec", "-s", sess_name, "--timeout", "40"],
-                stdin_text=build_remote_stop_engine_code(),
-                timeout=50,
-            )
+            stop_code = build_remote_stop_engine_code()
+            cp = self._run_mux_python(sess_name, stop_code, timeout=45, label="stop-engine")
+            if cp is None:
+                cp = self._run_colab(
+                    ["exec", "-s", sess_name, "--timeout", "40"],
+                    stdin_text=stop_code,
+                    timeout=50,
+                )
             raw_out = strip_ansi(f"{cp.stdout}\n{cp.stderr}").strip()
             if cp.returncode != 0:
                 self.log(f"Stop model server returned warning: {raw_out[-240:]}", "warn")
@@ -3174,6 +3332,21 @@ class ColabEngineController:
         finally:
             self._stop_lock.release()
 
+    def mark_deploy_queued(self, *, reset_failures: bool = False) -> None:
+        """Immediately reflect a queued engine deploy before background pre-flight probes finish."""
+        with self.lock:
+            sess_name = self.config.get("session_name")
+            if not any(s.get("name") == sess_name for s in (self.state.get("sessions") or [])):
+                return
+            self.state["phase"] = "bootstrapping_vllm"
+            self.state["engine_stopped_by_user"] = False
+            self.state["next_retry_ts"] = None
+            self.state["last_error"] = None
+            self._deploy_in_flight = True
+            self._deploy_pending_readiness = False
+            if reset_failures:
+                self._consecutive_deploy_failures = 0
+
     def deploy_vllm_on_active_session(
         self,
         force_restart: bool = False,
@@ -3191,6 +3364,8 @@ class ColabEngineController:
                 reset_failures=reset_failures,
             )
         finally:
+            with self.lock:
+                self._deploy_in_flight = False
             self.deploy_lock.release()
 
     def _deploy_vllm_locked(
@@ -3204,22 +3379,32 @@ class ColabEngineController:
         with self.lock:
             start_epoch = self._session_epoch
             start_auth_epoch = self._auth_epoch
-            self.state["engine_stopped_by_user"] = False
-            self.state["token_speed"] = {
-                "measured_tps": None,
-                "completion_tokens": None,
-                "prompt_tokens": None,
-                "latency_ms": None,
-                "measured_at": None,
-                "experimental": True,
-            }
-            if reset_failures:
-                self._consecutive_deploy_failures = 0
+            prev_phase = str(self.state.get("phase") or "idle")
             cfg = dict(self.config)
             ev = dict(self.env_vars)
             sess_name = cfg["session_name"]
             sess = next((s for s in self.state["sessions"] if s.get("name") == sess_name), None)
+            if sess:
+                self.state["phase"] = "bootstrapping_vllm"
+                self.state["engine_stopped_by_user"] = False
+                self.state["next_retry_ts"] = None
+                self.state["last_error"] = None
+                self._deploy_in_flight = True
+                self._deploy_pending_readiness = False
+                self.state["token_speed"] = {
+                    "measured_tps": None,
+                    "completion_tokens": None,
+                    "prompt_tokens": None,
+                    "latency_ms": None,
+                    "measured_at": None,
+                    "experimental": True,
+                }
+                if reset_failures:
+                    self._consecutive_deploy_failures = 0
         if not sess:
+            with self.lock:
+                if self.state.get("phase") == "bootstrapping_vllm":
+                    self.state["phase"] = prev_phase
             self.log(f"Session '{sess_name}' is not active on server.", "warn")
             return False
 
@@ -3348,7 +3533,7 @@ class ColabEngineController:
                 force_restart=force_restart,
                 extra_args_override=eff_extra,
             )
-            exec_timeout = 600
+            exec_timeout = 90
         else:
             code = build_remote_vllm_launch_code(
                 cfg["model"],
@@ -3360,9 +3545,14 @@ class ColabEngineController:
                 force_restart=force_restart,
                 extra_args_override=eff_extra,
             )
-            exec_timeout = 600
+            exec_timeout = 90
 
-        cp = self._run_colab(["exec", "-s", sess_name, "--timeout", str(exec_timeout)], stdin_text=code, timeout=exec_timeout + 20)
+        cp = self._run_mux_python(sess_name, code, timeout=exec_timeout + 20, label=f"deploy:{engine}")
+        if cp is None:
+            cp = self._run_colab(["exec", "-s", sess_name, "--timeout", str(exec_timeout)], stdin_text=code, timeout=exec_timeout + 20)
+            if cp.returncode == 0:
+                with self.lock:
+                    self._last_kernel_exec_ts = time.monotonic()
         out = strip_ansi((cp.stdout + "\n" + cp.stderr)).strip()
         if cp.returncode != 0:
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]

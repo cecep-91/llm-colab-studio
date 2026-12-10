@@ -80,6 +80,8 @@ const BOOL_FLAGS_BY_ENGINE: Record<EngineId, Set<string>> = {
     "--enable-mixed-chunk",
     "--disable-radix-cache",
     "--disable-cuda-graph",
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
     "--enable-hierarchical-cache",
     "--trust-remote-code",
     "--ple-offload-embedding",

@@ -4950,8 +4950,17 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
             max_num_seqs=4,
             cfg={"max_model_len": 262144},
         )
-        no_redir_node = self._extract_ast_class(vllm_code, "_NoRedirectHandler")
-        fetch_node = self._extract_ast_func(vllm_code, "_fetch_bounded_json")
+        vllm_tree = ast.parse(vllm_code)
+        vllm_runner_src = next(
+            node.value.value
+            for node in ast.walk(vllm_tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_RUNNER_CODE" for t in node.targets)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        )
+        no_redir_node = self._extract_ast_class(vllm_runner_src, "_NoRedirectHandler")
+        fetch_node = self._extract_ast_func(vllm_runner_src, "_fetch_bounded_json")
         fetch_mod = compile(
             ast.fix_missing_locations(ast.Module(body=[no_redir_node, fetch_node], type_ignores=[])),
             "<embedded_fetch_json>",
@@ -5163,6 +5172,113 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
         self.assertIn("_detect_cuda_ptx_mismatch", code)
         self.assertIn('"--mm-encoder-attn-backend", "TORCH_SDPA"', code)
         self.assertIn('"--attention-backend", "TRITON_ATTN"', code)
+
+    def test_ssh_mux_log_stream_deploy_queue_and_polystrata_nested_tokenizer(self):
+        import socket
+        from types import SimpleNamespace
+        from starlette.websockets import WebSocketDisconnect
+
+        poly_code = build_remote_polystrata_launch_code(
+            model="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            served_name="qwen4",
+            max_num_seqs=1,
+            cfg={"max_model_len": 16384, "extra_polystrata_args": ""},
+        )
+        self.assertIn('os.path.join(tok_root, "tokenizer")', poly_code)
+        self.assertIn("TQDM_MININTERVAL", poly_code)
+        self.assertIn("UV_HTTP_TIMEOUT", poly_code)
+        self.assertIn("UV_CONCURRENT_DOWNLOADS", poly_code)
+
+        # vLLM and SGLang are detached too, and SGLang exposes venv PATH (ninja), CUDA_HOME, and 1.0 CUDA-graph translation
+        import ast
+        from backend.launch_args import validate_extra_args
+        self.assertEqual(
+            validate_extra_args("sglang", "--disable-decode-cuda-graph --disable-prefill-cuda-graph"),
+            ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"],
+        )
+        sg_code = build_remote_sglang_launch_code(
+            model="Qwen/Qwen2.5-0.5B-Instruct",
+            served_name="qwen-sgl",
+            max_num_seqs=2,
+            cfg={"max_model_len": 2048, "extra_sglang_args": "--disable-cuda-graph"},
+        )
+        self.assertIn("/content/.sglang-bootstrap.py", sg_code)
+        self.assertIn('env["CUDA_HOME"] = "/usr/local/cuda"', sg_code)
+        self.assertIn("venv_bin_dir", sg_code)
+        self.assertIn("--disable-decode-cuda-graph", sg_code)
+        self.assertIn("--disable-prefill-cuda-graph", sg_code)
+        self.assertIn(".sglang-exec.py", sg_code)
+        self.assertIn("_args.api_key = _k", sg_code)
+        sg_runner = next(
+            n.value.value
+            for n in ast.walk(ast.parse(sg_code))
+            if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_RUNNER_CODE" for t in n.targets)
+        )
+        ast.parse(sg_runner)
+        stop_code = build_remote_stop_engine_code()
+        self.assertIn(".vllm-bootstrap.py", stop_code)
+        self.assertIn(".sglang-bootstrap.py", stop_code)
+
+        with _browser_client() as client:
+            with self.assertRaises(WebSocketDisconnect) as ctx_origin:
+                with client.websocket_connect("/api/dev/logs?source=bootstrap", headers={"origin": "https://evil.example"}):
+                    pass
+            self.assertEqual(ctx_origin.exception.code, 4403)
+
+            with self.assertRaises(WebSocketDisconnect) as ctx_auth:
+                with client.websocket_connect("/api/dev/logs?source=bootstrap", headers={"origin": "http://testserver"}):
+                    pass
+            self.assertEqual(ctx_auth.exception.code, 4401)
+
+            MultiEngineLaunchSecurityAndInspectTests._login_admin(client)
+            with self.assertRaises(WebSocketDisconnect) as ctx_src:
+                with client.websocket_connect("/api/dev/logs?source=../../etc/passwd", headers={"origin": "http://testserver"}):
+                    pass
+            self.assertEqual(ctx_src.exception.code, 4400)
+
+            ctrl = get_controller()
+            sess_name = str(ctrl.config["session_name"])
+            with ctrl.lock:
+                prev_sessions = list(ctrl.state["sessions"])
+                prev_phase = ctrl.state["phase"]
+                prev_tun = ctrl.tunnel_proc
+                prev_bound = ctrl._tunnel_bound_session
+                ctrl.state["sessions"] = [{"name": sess_name, "hardware": "T4"}]
+                ctrl.state["phase"] = "idle"
+            sock_path = ctrl._ssh_control_path(sess_name)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                ctrl.mark_deploy_queued(reset_failures=True)
+                self.assertEqual(ctrl.state["phase"], "bootstrapping_vllm")
+
+                with self.assertRaises(ValueError):
+                    ctrl.build_log_stream_ssh_command("evil")
+
+                if sock_path.exists():
+                    sock_path.unlink()
+                srv.bind(str(sock_path))
+                with ctrl.lock:
+                    ctrl.tunnel_proc = SimpleNamespace(poll=lambda: None)
+                    ctrl._tunnel_bound_session = sess_name
+                argv_ssh, _, _ = ctrl.build_interactive_ssh_command()
+                self.assertIn(f"ControlPath={sock_path}", argv_ssh)
+                self.assertIn("ControlMaster=no", argv_ssh)
+                self.assertFalse(any(a.startswith("ProxyCommand=") for a in argv_ssh))
+
+                argv_log, _, _ = ctrl.build_log_stream_ssh_command("engine")
+                self.assertIn("-T", argv_log)
+                self.assertIn(f"ControlPath={sock_path}", argv_log)
+                self.assertIn("/content/polystrata-engine.log", argv_log[-1])
+            finally:
+                srv.close()
+                if sock_path.exists():
+                    sock_path.unlink()
+                with ctrl.lock:
+                    ctrl.state["sessions"] = prev_sessions
+                    ctrl.state["phase"] = prev_phase
+                    ctrl.tunnel_proc = prev_tun
+                    ctrl._tunnel_bound_session = prev_bound
 
 
 if __name__ == "__main__":

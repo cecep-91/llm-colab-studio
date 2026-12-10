@@ -131,6 +131,7 @@ export default function App() {
   const pollAbortRef = useRef<AbortController | null>(null);
   const pollSeqRef = useRef(0);
   const lastSnapshotJsonRef = useRef<string | null>(null);
+  const busyActionRef = useRef<string | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -303,6 +304,8 @@ export default function App() {
   );
 
   async function runAction(label: string, fn: () => Promise<void>) {
+    if (busyActionRef.current !== null) return;
+    busyActionRef.current = label;
     setBusyAction(label);
     try {
       await fn();
@@ -312,6 +315,7 @@ export default function App() {
         showToast(err instanceof Error ? err.message : "Action failed", "error");
       }
     } finally {
+      busyActionRef.current = null;
       setBusyAction(null);
     }
   }
@@ -621,11 +625,16 @@ export default function App() {
                     }
                     onRestartEngine={() =>
                       runAction("deploy", async () => {
-                        await apiRequest("/api/deploy", {
+                        const res = await apiRequest<{ already_running?: boolean }>("/api/deploy", {
                           method: "POST",
                           body: JSON.stringify({ force_restart: true }),
                         });
-                        showToast(`Starting ${activeEngineLabel} as '${servedAlias}'...`, "info");
+                        showToast(
+                          res?.already_running
+                            ? `${activeEngineLabel} launch is already in progress.`
+                            : `Starting ${activeEngineLabel} as '${servedAlias}'...`,
+                          "info"
+                        );
                       })
                     }
                     onStopModel={() =>
