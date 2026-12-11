@@ -733,6 +733,11 @@ async def api_model_inspect(
         kv_cache_dtype=eff_kv_dtype,
         detected_ram_gib=vm.get("ram_total_gib"),
         enable_ram_offload=eff_ram_offload,
+        assume_high_mem=ctrl.should_assume_high_mem(
+            active_hw or (cfg["gpu_chain"][0] if cfg.get("gpu_chain") else None),
+            cfg,
+            enable_ram_offload=eff_ram_offload,
+        ),
     )
     return {"inspection": inspection, "concurrency": concurrency}
 
@@ -899,6 +904,11 @@ async def api_concurrency_preview(
         kv_cache_dtype=kv_cache_dtype,
         detected_ram_gib=detected_ram_gib,
         enable_ram_offload=enable_ram_offload,
+        assume_high_mem=ctrl.should_assume_high_mem(
+            active_hw or (gpu_chain[0] if gpu_chain else None),
+            cfg,
+            enable_ram_offload=enable_ram_offload,
+        ),
     )
 
 

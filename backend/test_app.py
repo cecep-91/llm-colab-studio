@@ -5542,6 +5542,210 @@ class RemoteScriptGuardsAndHfInspectorTests(unittest.TestCase):
                     cfg={"max_model_len": 8192, "enable_vision": True, "mmproj_file": "weights.gguf"},
                 )
 
+    def test_free_tier_provisioning_and_dynamic_host_ram(self):
+        from types import SimpleNamespace
+
+        gguf_meta = {
+            "verified": True,
+            "exists": True,
+            "model_id": "test-org/Test-MoE-GGUF",
+            "format": "gguf",
+            "recommended_engine": "polystrata",
+            "weights_gib": 21.55,
+            "gguf_quants": [
+                {
+                    "quant": "IQ2_XXS",
+                    "filename": "Test-MoE-IQ2_XXS.gguf",
+                    "primary_file": "Test-MoE-IQ2_XXS.gguf",
+                    "shard_count": 1,
+                    "size_gib": 21.55,
+                    "bits_per_weight": 2.4,
+                }
+            ],
+            "selected_gguf_quant": "IQ2_XXS",
+            "arch_known": True,
+            "kv_params": {
+                "num_hidden_layers": 40,
+                "full_attention_layers": 10,
+                "linear_attention_layers": 30,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "fp8_kv_calibrated": False,
+                "linear_state_gib_per_seq": 0.0586,
+                "is_moe": True,
+                "active_param_ratio": 0.09,
+            },
+        }
+        with _browser_client() as client:
+            MultiEngineLaunchSecurityAndInspectTests._login_admin(client)
+            ctrl = get_controller()
+            MultiEngineLaunchSecurityAndInspectTests._reset_controller_defaults(ctrl)
+            try:
+                ctrl.validate_and_update_config(
+                    {
+                        "engine": "polystrata",
+                        "model": "test-org/Test-MoE-GGUF",
+                        "gguf_file": "Test-MoE-IQ2_XXS.gguf",
+                        "gguf_quant": "IQ2_XXS",
+                        "model_meta": gguf_meta,
+                        "gpu_chain": ["T4"],
+                        "high_mem": False,
+                        "enable_ram_offload": True,
+                        "min_cu_floor": 15.0,
+                        "auto_stop_on_floor": True,
+                        "max_model_len": 32768,
+                    }
+                )
+                with ctrl.lock:
+                    ctrl.state["account"] = {"email": "free@example.com"}
+                    ctrl.state["gpu_availability"] = ctrl._build_gpu_availability(
+                        checked=True,
+                        subscription_tier="FREE",
+                        eligible_gpus=["T4"],
+                        eligible_gpus_known=True,
+                    )
+                    ctrl.state["usage"] = {
+                        "balance_cu": 0.0,
+                        "usage_rate_hr": 0.0,
+                        "active_assignments": 0,
+                        "estimated_hours_left": None,
+                        "rate_estimated": False,
+                    }
+                    ctrl.state["sessions"] = []
+                    ctrl.state["remote"]["gpu"] = None
+                    ctrl.state["remote"]["vm"] = {}
+
+                # 1. FREE account estimates standard 12.7 GiB T4 host RAM (not 51 GiB High-RAM)
+                free_conc = ctrl._compute_concurrency_for_cfg(ctrl.get_config_snapshot())
+                self.assertEqual(free_conc["ram_offload"]["host_ram_gib"], 12.7)
+                self.assertFalse(free_conc["ram_offload"]["fits_with_offload"])
+
+                # Preview endpoint matches 12.7 GiB for FREE account
+                r_prev = client.post(
+                    "/api/concurrency/preview",
+                    json={
+                        "engine": "polystrata",
+                        "model": "test-org/Test-MoE-GGUF",
+                        "gguf_file": "Test-MoE-IQ2_XXS.gguf",
+                        "gguf_quant": "IQ2_XXS",
+                        "model_meta": gguf_meta,
+                        "gpu_chain": ["T4"],
+                        "gpu_tier": "T4",
+                        "enable_ram_offload": True,
+                        "max_model_len": 32768,
+                    },
+                )
+                self.assertEqual(r_prev.status_code, 200)
+                self.assertEqual(r_prev.json()["ram_offload"]["host_ram_gib"], 12.7)
+
+                # 2. Active-session cost guard skips CU floor on FREE account
+                with ctrl.lock:
+                    ctrl.state["sessions"] = [{"name": ctrl.config["session_name"], "endpoint": "gpu-t4-s-free1", "hardware": "T4"}]
+                self.assertIsNone(ctrl.evaluate_cost_guard())
+
+                # 3. Provisioner skips CU floor on FREE account and omits --high-mem
+                seen_cmds: list[list[str]] = []
+                with ctrl.lock:
+                    ctrl.state["sessions"] = []
+                    ctrl.state["auto_enabled"] = True
+
+                def _fake_colab_free(args, **kwargs):
+                    seen_cmds.append(list(args))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                reconcile_seq = iter([("none", None), ("none", None), ("adopt", {"name": ctrl.config["session_name"], "hardware": "T4"})])
+                with (
+                    patch.object(ctrl, "_reconcile_single_runtime", side_effect=lambda _s: next(reconcile_seq)),
+                    patch.object(ctrl, "_run_colab", side_effect=_fake_colab_free),
+                    patch.object(ctrl, "deploy_vllm_on_active_session", return_value=True) as mock_deploy,
+                ):
+                    ctrl._attempt_assign_and_run_locked()
+                self.assertEqual(seen_cmds, [["new", "-s", ctrl.config["session_name"], "--gpu", "T4"]])
+                mock_deploy.assert_called_once()
+
+                # 4. PAID tier: 51.0 GiB default with offload, -s- endpoint overrides to 12.7, -hm- to 51.0, live vm overrides all
+                with ctrl.lock:
+                    ctrl.state["gpu_availability"] = ctrl._build_gpu_availability(
+                        checked=True,
+                        subscription_tier="PRO",
+                        eligible_gpus=["T4", "L4"],
+                        eligible_gpus_known=True,
+                    )
+                    ctrl.state["sessions"] = []
+                self.assertEqual(ctrl._compute_concurrency_for_cfg(ctrl.get_config_snapshot())["ram_offload"]["host_ram_gib"], 51.0)
+                with ctrl.lock:
+                    ctrl.state["sessions"] = [{"name": ctrl.config["session_name"], "endpoint": "gpu-t4-s-std1", "hardware": "T4"}]
+                self.assertEqual(ctrl._compute_concurrency_for_cfg(ctrl.get_config_snapshot())["ram_offload"]["host_ram_gib"], 12.7)
+                with ctrl.lock:
+                    ctrl.state["sessions"] = [{"name": ctrl.config["session_name"], "endpoint": "gpu-t4-hm-hi1", "hardware": "T4"}]
+                self.assertEqual(ctrl._compute_concurrency_for_cfg(ctrl.get_config_snapshot())["ram_offload"]["host_ram_gib"], 51.0)
+                with ctrl.lock:
+                    ctrl.state["remote"]["vm"] = {"ram_total_gib": 25.4}
+                self.assertEqual(ctrl._compute_concurrency_for_cfg(ctrl.get_config_snapshot())["ram_offload"]["host_ram_gib"], 25.4)
+
+                # 5. PAID tier below min_cu_floor still pauses and logs a warning
+                with ctrl.lock:
+                    ctrl.state["sessions"] = []
+                    ctrl.state["remote"]["vm"] = {}
+                    ctrl.state["usage"]["balance_cu"] = 5.0
+                    ctrl.state["auto_enabled"] = True
+                    ctrl.state["events"] = []
+                with patch.object(ctrl, "_reconcile_single_runtime", return_value=("none", None)):
+                    ctrl._attempt_assign_and_run_locked()
+                with ctrl.lock:
+                    self.assertEqual(ctrl.state["phase"], "paused_low_cu")
+                    self.assertFalse(ctrl.state["auto_enabled"])
+                    self.assertTrue(any("CU floor" in str(e.get("msg", "")) for e in ctrl.state["events"]))
+
+                # 6. High-mem eligibility rejection falls back to standard RAM without --high-mem
+                retry_cmds: list[list[str]] = []
+                with ctrl.lock:
+                    ctrl.state["usage"]["balance_cu"] = None
+                    ctrl.state["gpu_availability"] = ctrl._build_gpu_availability(
+                        checked=False,
+                        subscription_tier="UNKNOWN",
+                        eligible_gpus=[],
+                        eligible_gpus_known=False,
+                    )
+                    ctrl.state["auto_enabled"] = True
+
+                def _fake_colab_fallback(args, **kwargs):
+                    retry_cmds.append(list(args))
+                    if "--high-mem" in args:
+                        return SimpleNamespace(returncode=1, stdout="", stderr="403 high-mem runtime requires Colab Pro subscription")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                fb_seq = iter([("none", None), ("none", None), ("none", None), ("adopt", {"name": ctrl.config["session_name"], "hardware": "T4"})])
+                with (
+                    patch.object(ctrl, "_reconcile_single_runtime", side_effect=lambda _s: next(fb_seq)),
+                    patch.object(ctrl, "_run_colab", side_effect=_fake_colab_fallback),
+                    patch.object(ctrl, "deploy_vllm_on_active_session", return_value=True),
+                ):
+                    ctrl._attempt_assign_and_run_locked()
+                self.assertEqual(
+                    retry_cmds,
+                    [
+                        ["new", "-s", ctrl.config["session_name"], "--gpu", "T4", "--high-mem"],
+                        ["new", "-s", ctrl.config["session_name"], "--gpu", "T4"],
+                    ],
+                )
+            finally:
+                with ctrl.lock:
+                    ctrl.state["account"] = {}
+                    ctrl.state["sessions"] = []
+                    ctrl.state["remote"]["gpu"] = None
+                    ctrl.state["remote"]["vm"] = {}
+                    ctrl.state["usage"]["balance_cu"] = None
+                    ctrl.state["auto_enabled"] = False
+                    ctrl.state["gpu_availability"] = ctrl._build_gpu_availability(
+                        checked=False,
+                        subscription_tier="UNLINKED",
+                        eligible_gpus=[],
+                        eligible_gpus_known=False,
+                    )
+                MultiEngineLaunchSecurityAndInspectTests._reset_controller_defaults(ctrl)
+                client.post("/api/config", json=ctrl.get_config_snapshot())
+
 
 if __name__ == "__main__":
     unittest.main()

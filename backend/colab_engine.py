@@ -586,12 +586,55 @@ class ColabEngineController:
                 return True
         return False
 
+    def _can_use_high_mem(
+        self,
+        gpu: str | None,
+        cfg: dict[str, Any],
+        *,
+        tier: str | None = None,
+        enable_ram_offload: bool | None = None,
+    ) -> bool:
+        eff_tier = (
+            tier
+            if tier is not None
+            else str((self.state.get("gpu_availability") or {}).get("subscription_tier") or "UNKNOWN")
+        ).strip().upper()
+        if eff_tier == "FREE":
+            return False
+        offload = bool(cfg.get("enable_ram_offload", False)) if enable_ram_offload is None else bool(enable_ram_offload)
+        return bool(cfg.get("high_mem") or str(gpu or "").strip().upper() == "A100" or offload)
+
+    def should_assume_high_mem(
+        self,
+        target_gpu: str | None,
+        cfg: dict[str, Any],
+        *,
+        enable_ram_offload: bool | None = None,
+    ) -> bool:
+        with self.lock:
+            sessions = list(self.state.get("sessions") or [])
+            tier = str((self.state.get("gpu_availability") or {}).get("subscription_tier") or "UNKNOWN")
+            target_name = str(cfg.get("session_name") or "")
+        active = next((s for s in sessions if s.get("name") == target_name), sessions[0] if sessions else None)
+        if active is not None:
+            endpoint = str(active.get("endpoint") or "").lower()
+            active_hw = str(active.get("hardware") or "").strip().upper()
+            norm_target = str(target_gpu or "").strip().upper()
+            if not norm_target or not active_hw or active_hw in norm_target or norm_target in active_hw:
+                if "-hm-" in endpoint:
+                    return True
+                if "-s-" in endpoint:
+                    return False
+        return self._can_use_high_mem(target_gpu, cfg, tier=tier, enable_ram_offload=enable_ram_offload)
+
     def _concurrency_cache_key_locked(self, cfg: dict[str, Any]) -> tuple[Any, ...]:
         remote = self.state.get("remote") or {}
         gpu = remote.get("gpu") or {}
         vm = remote.get("vm") or {}
         sessions = self.state.get("sessions") or []
         active_hw = gpu.get("name") or (sessions[0].get("hardware") if sessions else None)
+        active_endpoint = sessions[0].get("endpoint") if sessions else None
+        sub_tier = str((self.state.get("gpu_availability") or {}).get("subscription_tier") or "UNKNOWN")
         vram_mib = gpu.get("mem_total_mib")
         ram_gib = vm.get("ram_total_gib")
         eng = str(cfg.get("engine") or "vllm")
@@ -610,7 +653,10 @@ class ColabEngineController:
             str(cfg.get("gguf_file") or ""),
             str(cfg.get("gguf_quant") or ""),
             int(cfg.get("max_model_len") or 0),
+            bool(cfg.get("high_mem", False)),
             bool(cfg.get("enable_ram_offload", False)),
+            sub_tier,
+            active_endpoint,
             tuple(cfg.get("gpu_chain") or ()),
             str(cfg.get(extra_key) or ""),
             meta_sig,
@@ -701,6 +747,7 @@ class ColabEngineController:
             ram_gib = vm.get("ram_total_gib")
 
         gpu_mem_util, kv_cache_dtype = self._extract_concurrency_hints(cfg)
+        target_gpu = active_hw or (cfg["gpu_chain"][0] if cfg.get("gpu_chain") else None)
         return calculate_concurrency(
             model_id=cfg["model"],
             max_model_len=int(cfg["max_model_len"]),
@@ -715,6 +762,7 @@ class ColabEngineController:
             kv_cache_dtype=kv_cache_dtype,
             detected_ram_gib=ram_gib,
             enable_ram_offload=bool(cfg.get("enable_ram_offload", False)),
+            assume_high_mem=self.should_assume_high_mem(target_gpu, cfg),
         )
 
     def _recompute_concurrency(self) -> dict[str, Any]:
@@ -1172,12 +1220,18 @@ class ColabEngineController:
             sessions = list(self.state.get("sessions") or [])
             has_active = any(s.get("name") == sess_name for s in sessions)
             balance_cu = (self.state.get("usage") or {}).get("balance_cu")
+            sub_tier = str((self.state.get("gpu_availability") or {}).get("subscription_tier") or "UNKNOWN").strip().upper()
         if not has_active:
             return None
 
         reason: str | None = None
         stop_phase = "stopped_cost_guard"
-        if cfg.get("auto_stop_on_floor") and balance_cu is not None and float(balance_cu) < float(cfg.get("min_cu_floor", 15.0)):
+        if (
+            sub_tier != "FREE"
+            and cfg.get("auto_stop_on_floor")
+            and balance_cu is not None
+            and float(balance_cu) < float(cfg.get("min_cu_floor", 15.0))
+        ):
             reason = (
                 f"Low Compute Unit floor reached ({float(balance_cu):.2f} CU < "
                 f"{float(cfg.get('min_cu_floor', 15.0)):g} CU floor)"
@@ -3717,12 +3771,18 @@ class ColabEngineController:
                 return
             balance = self.state["usage"].get("balance_cu")
 
-        if balance is not None and balance < cfg["min_cu_floor"]:
+        gpu_avail = self.get_gpu_availability()
+        if gpu_avail["subscription_tier"] != "FREE" and balance is not None and balance < cfg["min_cu_floor"]:
             if active_sess and active_sess.get("name") == sess_name and cfg["auto_stop_on_floor"]:
                 self.stop_remote_session(sess_name)
             with self.lock:
                 self.state["auto_enabled"] = False
                 self.state["phase"] = "paused_low_cu"
+            self.log(
+                f"Paused auto-provisioner: Compute Unit balance ({float(balance):.2f} CU) is below the "
+                f"{float(cfg['min_cu_floor']):g} CU floor.",
+                "warn",
+            )
             return
 
         if status_code in ("error", "blocked"):
@@ -3802,46 +3862,45 @@ class ColabEngineController:
             if recheck != "none":
                 return
 
-            use_high_mem = bool(cfg["high_mem"] or gpu == "A100" or cfg.get("enable_ram_offload"))
-            gpu_label = f"{gpu} (High-RAM)" if use_high_mem else gpu
-            with self.lock:
-                self.state["phase"] = f"assigning_{gpu}"
-                self.state["assign_attempts"] += 1
-                attempt_no = self.state["assign_attempts"]
+            want_high_mem = self._can_use_high_mem(gpu, cfg, tier=gpu_avail["subscription_tier"])
+            ram_attempts = [True, False] if (want_high_mem and gpu != "A100") else [want_high_mem]
+            for use_high_mem in ram_attempts:
+                gpu_label = f"{gpu} (High-RAM)" if use_high_mem else gpu
+                with self.lock:
+                    self.state["phase"] = f"assigning_{gpu}"
+                    self.state["assign_attempts"] += 1
+                    attempt_no = self.state["assign_attempts"]
 
-            cmd = ["new", "-s", sess_name, "--gpu", gpu]
-            if use_high_mem:
-                cmd.append("--high-mem")
-            self.log(f"Attempt #{attempt_no}: requesting Colab {gpu_label}...")
-            cp = self._run_colab(cmd, timeout=95)
-            if cp.returncode == 0:
-                self._clear_tos_required()
-                post_code, _ = self._reconcile_single_runtime(sess_name)
-                if post_code == "adopt":
-                    with self.lock:
-                        if (
-                            not self.state["auto_enabled"]
-                            or self.state.get("engine_stopped_by_user")
-                            or self._session_epoch != start_session_epoch
-                            or self._auth_epoch != start_auth_epoch
-                        ):
-                            return
-                    if self.deploy_vllm_on_active_session(release_on_mismatch=True):
+                cmd = ["new", "-s", sess_name, "--gpu", gpu]
+                if use_high_mem:
+                    cmd.append("--high-mem")
+                self.log(f"Attempt #{attempt_no}: requesting Colab {gpu_label}...")
+                cp = self._run_colab(cmd, timeout=95)
+                if cp.returncode == 0:
+                    self._clear_tos_required()
+                    post_code, _ = self._reconcile_single_runtime(sess_name)
+                    if post_code == "adopt":
                         with self.lock:
-                            self.state["next_retry_ts"] = None
-                    # VM was allocated via `colab new`; NEVER fall through to overwrite deploy_failed with "All GPUs busy"
-                    return
-                if post_code == "blocked":
-                    return
-            else:
+                            if (
+                                not self.state["auto_enabled"]
+                                or self.state.get("engine_stopped_by_user")
+                                or self._session_epoch != start_session_epoch
+                                or self._auth_epoch != start_auth_epoch
+                            ):
+                                return
+                        if self.deploy_vllm_on_active_session(release_on_mismatch=True):
+                            with self.lock:
+                                self.state["next_retry_ts"] = None
+                        # VM was allocated via `colab new`; NEVER fall through to overwrite deploy_failed with "All GPUs busy"
+                        return
+                    if post_code == "blocked":
+                        return
+                    break
+
                 assign_err = "\n".join(p for p in (cp.stdout, cp.stderr) if p).strip()
                 if _is_tos_error(assign_err):
                     self._mark_tos_required(assign_err)
                     return
-                if _GENERIC_503_CAPACITY_RE.search(assign_err):
-                    self.log(f"{gpu_label} temporarily unavailable (HTTP 503), checking next option.", "warn")
-                else:
-                    self.log(f"{gpu_label} slot busy, checking next option.", "warn")
                 post_fail, late_sess = self._reconcile_single_runtime(sess_name)
                 if post_fail == "adopt" and late_sess is not None:
                     self._clear_tos_required()
@@ -3856,8 +3915,27 @@ class ColabEngineController:
                     if self.deploy_vllm_on_active_session(release_on_mismatch=True):
                         with self.lock:
                             self.state["next_retry_ts"] = None
-                    # VM was allocated despite non-zero exit; NEVER fall through to overwrite deploy_failed
                     return
+                if post_fail == "blocked":
+                    return
+                if (
+                    use_high_mem
+                    and gpu != "A100"
+                    and re.search(
+                        r"high[-_ ]?mem|memory shape|not eligible|ineligible|not allowed|forbidden|\b403\b|permission|subscription|compute unit|\bpro\b",
+                        assign_err,
+                        re.IGNORECASE,
+                    )
+                ):
+                    self.log(f"{gpu_label} not available for this account; retrying {gpu} with standard RAM.", "warn")
+                    continue
+                if _GENERIC_503_CAPACITY_RE.search(assign_err):
+                    self.log(f"{gpu_label} temporarily unavailable (HTTP 503), checking next option.", "warn")
+                else:
+                    brief = self._scrub_secrets(" ".join(assign_err.split()))[:180]
+                    detail = f" ({brief})" if brief else ""
+                    self.log(f"{gpu_label} slot unavailable{detail}, checking next option.", "warn")
+                break
 
         with self.lock:
             if not self.state["auto_enabled"] or self._auth_epoch != start_auth_epoch:

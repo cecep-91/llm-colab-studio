@@ -24,7 +24,7 @@ GPU_BANDWIDTH_GBS: dict[str, float] = {
 }
 CPU_OFFLOAD_BANDWIDTH_GBS = 45.0  # Effective DDR / PCIe streaming bandwidth during offload
 
-# Typical Colab host RAM per GPU tier used only when live VM telemetry isn't available yet
+# Typical Colab High-RAM host memory per GPU tier when live VM telemetry isn't available yet
 DEFAULT_COLAB_HOST_RAM_GIB: dict[str, float] = {
     "G4": 167.0,
     "H100": 167.0,
@@ -32,6 +32,17 @@ DEFAULT_COLAB_HOST_RAM_GIB: dict[str, float] = {
     "L4": 53.0,
     "T4": 51.0,
 }
+
+# Standard (non-High-RAM) Colab host memory fallback (free-tier T4 ships with ~12.7 GiB RAM)
+DEFAULT_COLAB_STANDARD_HOST_RAM_GIB: dict[str, float] = {
+    **DEFAULT_COLAB_HOST_RAM_GIB,
+    "T4": 12.7,
+}
+
+
+def _default_host_ram_gib(tier: str, *, high_mem: bool = True) -> float:
+    table = DEFAULT_COLAB_HOST_RAM_GIB if high_mem else DEFAULT_COLAB_STANDARD_HOST_RAM_GIB
+    return table.get(tier, 83.5 if high_mem else 12.7)
 
 # Known open-weight model profiles (verified against HuggingFace config.json & safetensors sizes)
 CURATED_MODEL_PROFILES: dict[str, dict[str, Any]] = {
@@ -700,6 +711,7 @@ def calculate_concurrency(
     kv_cache_dtype: str | None = None,
     detected_ram_gib: float | None = None,
     enable_ram_offload: bool = False,
+    assume_high_mem: bool = True,
 ) -> dict[str, Any]:
     """Compute exact safe concurrent full-context users, RAM offload plan, and experimental tok/s.
 
@@ -721,7 +733,7 @@ def calculate_concurrency(
     host_ram_gib = (
         round(float(detected_ram_gib), 2)
         if (detected_ram_gib is not None and detected_ram_gib > 1.0)
-        else DEFAULT_COLAB_HOST_RAM_GIB.get(tier, 83.5)
+        else _default_host_ram_gib(tier, high_mem=assume_high_mem)
     )
 
     clean_model_id = (model_id or "").strip()
@@ -920,7 +932,7 @@ def calculate_concurrency(
         g_pool = max(0.0, g_usable - base_fixed_no_offload)
         g_raw = int(g_pool // denom)
         if g_raw == 0 and enable_ram_offload:
-            g_ram = host_ram_gib if g_tier == tier else DEFAULT_COLAB_HOST_RAM_GIB.get(g_tier, 53.0)
+            g_ram = host_ram_gib if g_tier == tier else _default_host_ram_gib(g_tier, high_mem=assume_high_mem)
             g_off = _compute_ram_offload(
                 engine=eng,
                 tier=g_tier,
