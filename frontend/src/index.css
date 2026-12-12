@@ -2,8 +2,11 @@
 @import "@fontsource-variable/jetbrains-mono";
 @import "tailwindcss";
 
+/* `dark:` utilities follow the app's theme toggle (.dark on <html>), not the OS preference. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --background: #f8f8fa;
+  --background: #f4f4f6;
   --foreground: #09090b;
   --sidebar: #f2f2f5;
   --sidebar-active: #ffffff;
@@ -43,6 +46,11 @@
   --chart-ram: #d97706;
   --chart-grid: rgba(113, 113, 122, 0.20);
   --chart-tick: #52525b;
+
+  /* Depth */
+  --shadow-card: 0 1px 2px 0 rgb(16 24 40 / 0.04), 0 2px 6px -2px rgb(16 24 40 / 0.06);
+  --sheen-card: none;
+  --glow-page: rgb(16 185 129 / 0.07);
 }
 
 .dark {
@@ -50,14 +58,14 @@
   --foreground: #fafafa;
   --sidebar: #0d0d11;
   --sidebar-active: #1d1d25;
-  --card: #121217;
+  --card: #131318;
   --card-elevated: #16161d;
   --card-foreground: #fafafa;
   --popover: #16161d;
   --popover-foreground: #fafafa;
   --muted: #1b1b22;
   --muted-foreground: #a1a1aa;
-  --border: #272730;
+  --border: #25252e;
   --input: #2e2e38;
   --primary: #f4f4f5;
   --primary-foreground: #09090b;
@@ -86,6 +94,11 @@
   --chart-ram: #f59e0b;
   --chart-grid: rgba(161, 161, 170, 0.16);
   --chart-tick: #a1a1aa;
+
+  /* Depth */
+  --shadow-card: inset 0 1px 0 0 rgb(255 255 255 / 0.04), 0 1px 2px 0 rgb(0 0 0 / 0.45), 0 8px 24px -12px rgb(0 0 0 / 0.5);
+  --sheen-card: linear-gradient(180deg, rgb(255 255 255 / 0.022), rgb(255 255 255 / 0) 140px);
+  --glow-page: rgb(16 185 129 / 0.06);
 }
 
 @theme inline {
@@ -136,132 +149,167 @@
   }
 }
 
-/* Precision Horizontal Dynamic Tiling:
-   - Mobile (<640px): 1-col stack
-   - Tablet / Compact Desktop (640px-1279px): 2-col (or 3-col for 3-card engine row) with full breathing room
-   - Desktop xl+ (>=1280px): Single-row dynamic tiling with smooth side-drawer reveal
-*/
-.dtile-grid {
+/* Depth: soft page glow, lifted card surfaces, and a status-tinted hero. */
+.app-backdrop {
+  background-image: radial-gradient(1100px 460px at 65% -180px, var(--glow-page), transparent 70%);
+  background-repeat: no-repeat;
+}
+
+.surface-card {
+  background-image: var(--sheen-card);
+  box-shadow: var(--shadow-card);
+}
+
+.hero-tone-success {
+  border-color: var(--success-border);
+  background-image: radial-gradient(520px 220px at 0% 0%, var(--success-soft), transparent 75%), var(--sheen-card);
+}
+
+.hero-tone-warning {
+  border-color: var(--warning-border);
+  background-image: radial-gradient(520px 220px at 0% 0%, var(--warning-soft), transparent 75%), var(--sheen-card);
+}
+
+/* Focus tiles (components/ui/focus-tile.tsx).
+   Default (touch, narrow screens): responsive grid with details stacked under the headline. */
+.focus-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
 }
 
-@media (min-width: 640px) and (max-width: 1279px) {
-  .dtile-grid {
+@media (min-width: 640px) {
+  .focus-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .dtile-grid[data-tile-count="3"] {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 @media (min-width: 1280px) {
-  .dtile-grid {
-    grid-template-columns: var(--dtile-cols);
-    transition: grid-template-columns 220ms cubic-bezier(0.2, 0.9, 0.25, 1);
+  .focus-row {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
-.dtile-card {
-  position: relative;
-  min-width: 0;
-  overflow: hidden;
-  contain: layout style;
-  transition:
-    border-color 150ms ease,
-    background-color 150ms ease,
-    opacity 160ms ease,
-    box-shadow 180ms ease;
-}
-
-@media (min-width: 1280px) {
-  .dtile-card[data-tile-state="idle"]::after {
-    content: "";
-    position: absolute;
-    right: 6px;
-    top: 50%;
-    width: 3px;
-    height: 16px;
-    border-radius: 9999px;
-    transform: translateY(-50%);
-    background-color: color-mix(in srgb, var(--muted-foreground) 22%, transparent);
-    transition: opacity 150ms ease, background-color 150ms ease;
-    pointer-events: none;
-  }
-
-  .dtile-card[data-tile-state="expanded"]::after,
-  .dtile-card[data-tile-state="compressed"]::after {
-    opacity: 0;
-  }
-}
-
-.dtile-card[data-tile-state="compressed"] {
-  opacity: 0.78;
-}
-
-.dtile-card[data-tile-state="expanded"] {
-  opacity: 1;
-  border-color: color-mix(in srgb, var(--foreground) 24%, var(--border));
-  box-shadow: 0 8px 24px -14px rgba(0, 0, 0, 0.35);
-}
-
-.dtile-split {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  min-width: 0;
-}
-
-.dtile-main {
-  min-width: 0;
-}
-
-.dtile-aside {
-  min-width: 0;
-  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+.focus-tile-details {
+  margin-top: 0.5rem;
   padding-top: 0.5rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
-@media (min-width: 1280px) {
-  .dtile-split {
-    flex-direction: row;
-    align-items: center;
-    gap: 0;
-    height: 100%;
+/* Wide, hover-capable screens: one compact row. Only the tile width animates; the rest follows from static
+   layout, which is what keeps it smooth:
+   - the focused tile's headline keeps its resting width, so it stays still while the drawer opens beside it;
+   - the drawer text is laid out once at its final width inside a clipping box, so nothing re-wraps or
+     re-truncates frame by frame, and it fades in only once the drawer is mostly open;
+   - a short hover intent delay means sweeping across the row never half-opens the tiles passed over,
+     and a hand-off from one tile to the next moves both together.
+   Height is fixed, so nothing outside the row moves. */
+@media (hover: hover) and (pointer: fine) and (min-width: 1280px) {
+  .focus-row {
+    --focus-gap: 0.75rem;
+    --focus-grow: 2.2;
+    --focus-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --focus-intent: 70ms;
+    /* One tile's content width at rest: four equal tiles minus the px-4 padding and 1px borders. */
+    --focus-rest-inner: calc((100cqw - 3 * var(--focus-gap)) / 4 - 2rem - 2px);
+    /* Width the focused tile gains, which is exactly the drawer's final width. */
+    --focus-drawer: calc(
+      (100cqw - 3 * var(--focus-gap)) * (var(--focus-grow) / (var(--focus-grow) + 3) - 0.25)
+    );
+    display: flex;
+    gap: var(--focus-gap);
+    container-type: inline-size;
   }
 
-  .dtile-main {
+  .focus-tile {
     flex: 1 1 0%;
+    min-width: 0;
+    height: 78px;
+    transition: flex-grow 300ms var(--focus-ease) var(--focus-intent);
+  }
+
+  .focus-tile-panel {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    overflow: hidden;
+    transition:
+      border-color 150ms ease var(--focus-intent),
+      box-shadow 200ms ease var(--focus-intent);
+  }
+
+  /* Never grows past its resting width; shrinks with the tile when a neighbour is focused. */
+  .focus-tile-panel > :first-child {
+    flex: 0 1 var(--focus-rest-inner);
     min-width: 0;
   }
 
-  .dtile-aside {
-    flex: 0 0 0px;
-    width: 0;
-    opacity: 0;
+  /* Clipping box that takes whatever width the tile gains. */
+  .focus-tile-details {
+    flex: 1 1 0%;
+    min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
     overflow: hidden;
+    margin: 0;
+    padding: 0;
     border-top: 0;
-    padding-top: 0;
-    padding-left: 0;
-    margin-left: 0;
-    border-left: 1px solid transparent;
-    transform: translateX(6px);
-    pointer-events: none;
-    transition:
-      opacity 150ms ease 40ms,
-      transform 190ms cubic-bezier(0.2, 0.9, 0.25, 1) 20ms;
+    opacity: 0;
+    /* Closing: fade out faster than the drawer's quick ease-out start, so no clipped text shows. */
+    transition: opacity 50ms linear calc(var(--focus-intent) - 30ms);
   }
 
-  .dtile-card[data-tile-state="expanded"] .dtile-aside {
-    flex: 0 0 47%;
-    width: 47%;
-    opacity: 1;
-    padding-left: 0.75rem;
+  /* Drawer content at its final width from the first frame, divider included. */
+  .focus-tile-details > * {
+    flex: 0 0 auto;
+    width: calc(var(--focus-drawer) - 0.75rem);
     margin-left: 0.75rem;
-    border-left-color: color-mix(in srgb, var(--border) 80%, transparent);
-    transform: translateX(0);
-    pointer-events: auto;
+    padding-left: 0.75rem;
+    border-left: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  }
+
+  /* Secondary bits (quant badge, "@ 256K", t/s chip) slide out of a narrowed tile in step with it, so the
+     main value never re-truncates while the row animates. */
+  .focus-aside {
+    max-width: 8rem;
+    overflow: hidden;
+    transition-property: max-width, opacity, padding, border-width;
+    transition-duration: 300ms, 150ms, 300ms, 300ms;
+    transition-timing-function: var(--focus-ease), ease, var(--focus-ease), var(--focus-ease);
+    transition-delay: var(--focus-intent);
+  }
+
+  .focus-row:has(.focus-tile:hover) .focus-tile:not(:hover) .focus-aside,
+  .focus-row:has(.focus-tile:focus-visible) .focus-tile:not(:focus-visible) .focus-aside {
+    max-width: 0;
+    opacity: 0;
+    padding-inline: 0;
+    border-inline-width: 0;
+  }
+
+  .focus-tile:hover,
+  .focus-tile:focus-visible {
+    flex-grow: var(--focus-grow);
+  }
+
+  .focus-tile:hover .focus-tile-panel,
+  .focus-tile:focus-visible .focus-tile-panel {
+    border-color: color-mix(in srgb, var(--foreground) 22%, var(--border));
+    box-shadow: 0 10px 24px -16px rgba(0, 0, 0, 0.45);
+  }
+
+  .focus-tile:focus-visible .focus-tile-panel {
+    box-shadow:
+      0 0 0 2px var(--ring),
+      0 10px 24px -16px rgba(0, 0, 0, 0.45);
+  }
+
+  .focus-tile:hover .focus-tile-details,
+  .focus-tile:focus-visible .focus-tile-details {
+    opacity: 1;
+    /* Opening: appear once the drawer is mostly open, so no half-clipped words show. */
+    transition: opacity 160ms ease calc(var(--focus-intent) + 150ms);
   }
 }
 

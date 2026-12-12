@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import type { AppSnapshot } from "@/types";
 import { apiRequest, logoutSession, setOnUnauthorized, UnauthorizedError } from "@/lib/api";
-import { getEngineDisplay, hasActiveSession, resolveStopSessionTarget } from "@/lib/format";
+import { getEngineDisplay, hasActiveSession, NO_PENDING_ACTIONS, resolveStopSessionTarget } from "@/lib/format";
 import { safeGetStorage, safeSetStorage } from "@/lib/storage";
 import { inferToastVariant, type ToastVariant } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -124,6 +124,7 @@ export default function App() {
   const [pendingNav, setPendingNav] = useState<NavKey | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [dark, setDark] = useState(() => safeGetStorage("qwen_theme") !== "light");
@@ -140,14 +141,16 @@ export default function App() {
 
   const showToast = useCallback((msg: string, variant?: ToastVariant) => {
     const tone = variant ?? inferToastVariant(msg);
+    // Same message replaces the visible toast instead of stacking a copy on every repeat click.
+    const opts = { id: msg };
     if (tone === "error") {
-      toast.error(msg);
+      toast.error(msg, opts);
     } else if (tone === "success") {
-      toast.success(msg);
+      toast.success(msg, opts);
     } else if (tone === "warning") {
-      toast.warning(msg);
+      toast.warning(msg, opts);
     } else {
-      toast(msg);
+      toast(msg, opts);
     }
   }, []);
 
@@ -393,6 +396,8 @@ export default function App() {
   const gpuRunning = hasActiveSession(snapshot) || isOnline;
   const servedAlias = snapshot.config.served_model_name || "qwen3.8-27b";
   const activeEngineLabel = getEngineDisplay(snapshot.config.engine).short;
+  const pendingActions = snapshot.pending_actions ?? NO_PENDING_ACTIONS;
+  const probing = busyAction === "ping" || pendingActions.ping;
   const activeNavLabel = NAV_ITEMS.find((n) => n.key === activeNav)?.label ?? "Dashboard";
 
   const renderSidebarBody = (inSheet: boolean) => (
@@ -503,7 +508,7 @@ export default function App() {
 
   return (
     <TooltipProvider delayDuration={160} skipDelayDuration={80} disableHoverableContent>
-      <div className="min-h-screen flex bg-background text-foreground">
+      <div className="app-backdrop min-h-screen flex bg-background text-foreground">
         {/* Keyboard Skip Link */}
         <a
           href="#main-content"
@@ -598,9 +603,18 @@ export default function App() {
                   size="sm"
                   variant="secondary"
                   className="shrink-0"
-                  onClick={() => void fetchSnapshot()}
+                  disabled={retrying}
+                  onClick={async () => {
+                    setRetrying(true);
+                    try {
+                      await fetchSnapshot();
+                    } finally {
+                      setRetrying(false);
+                    }
+                  }}
                 >
-                  Retry Now
+                  {retrying ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                  {retrying ? "Retrying..." : "Retry Now"}
                 </Button>
               </Alert>
             ) : null}
@@ -611,6 +625,7 @@ export default function App() {
                   <OverviewTab
                     snapshot={snapshot}
                     busyAction={busyAction}
+                    pendingActions={pendingActions}
                     onToggleAuto={(enabled) =>
                       runAction("auto", async () => {
                         await apiRequest("/api/auto", {
@@ -652,17 +667,25 @@ export default function App() {
                     onStopInstance={() =>
                       runAction("stop", async () => {
                         const target = resolveStopSessionTarget(snapshot);
-                        await apiRequest("/api/stop-session", {
+                        const res = await apiRequest<{ already_running?: boolean }>("/api/stop-session", {
                           method: "POST",
                           body: JSON.stringify(target ? { session_name: target } : {}),
                         });
-                        showToast("Stopping GPU session and ending billing.", "warning");
+                        showToast(
+                          res?.already_running
+                            ? "A GPU stop is already in progress."
+                            : "Stopping GPU session. Billing ends once Colab confirms.",
+                          "warning"
+                        );
                       })
                     }
                     onRefresh={() =>
                       runAction("refresh", async () => {
-                        await apiRequest("/api/refresh", { method: "POST" });
-                        showToast("Refreshed Colab status.", "info");
+                        const res = await apiRequest<{ already_running?: boolean }>("/api/refresh", { method: "POST" });
+                        showToast(
+                          res?.already_running ? "A Colab status sync is already running." : "Syncing Colab status...",
+                          "info"
+                        );
                       })
                     }
                     onToast={showToast}
@@ -674,6 +697,7 @@ export default function App() {
                     snapshot={snapshot}
                     onSaved={fetchSnapshot}
                     onDirtyChange={setScalingDirty}
+                    deploying={busyAction === "deploy" || pendingActions.deploy}
                     onRestartEngine={() =>
                       runAction("deploy", async () => {
                         await apiRequest("/api/deploy", {
@@ -690,10 +714,11 @@ export default function App() {
                 {activeNav === "telemetry" ? (
                   <TelemetryTab
                     snapshot={snapshot}
+                    probing={probing}
                     onProbe={() =>
                       runAction("ping", async () => {
-                        await apiRequest("/api/ping", { method: "POST" });
-                        showToast("Triggered GPU telemetry probe.", "info");
+                        const res = await apiRequest<{ already_running?: boolean }>("/api/ping", { method: "POST" });
+                        showToast(res?.already_running ? "A probe is already running." : "Probing GPU telemetry...", "info");
                       })
                     }
                     onToast={showToast}
@@ -703,10 +728,11 @@ export default function App() {
                 {activeNav === "developer" ? (
                   <DeveloperTab
                     snapshot={snapshot}
+                    probing={probing}
                     onProbe={() =>
                       runAction("ping", async () => {
-                        await apiRequest("/api/ping", { method: "POST" });
-                        showToast("Triggered live Colab probe.", "info");
+                        const res = await apiRequest<{ already_running?: boolean }>("/api/ping", { method: "POST" });
+                        showToast(res?.already_running ? "A probe is already running." : "Probing Colab VM...", "info");
                       })
                     }
                     onToast={showToast}

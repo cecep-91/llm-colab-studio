@@ -3867,6 +3867,9 @@ class ColabEngineController:
             for use_high_mem in ram_attempts:
                 gpu_label = f"{gpu} (High-RAM)" if use_high_mem else gpu
                 with self.lock:
+                    # A pause or account switch can land during the slow reconcile above: never request a VM after it.
+                    if not self.state["auto_enabled"] or self._auth_epoch != start_auth_epoch:
+                        return
                     self.state["phase"] = f"assigning_{gpu}"
                     self.state["assign_attempts"] += 1
                     attempt_no = self.state["assign_attempts"]
@@ -3955,7 +3958,10 @@ class ColabEngineController:
                 self.state["engine_stopped_by_user"] = False
                 self._consecutive_deploy_failures = 0
                 self._deploy_pending_readiness = False
-            elif self.state["phase"].startswith(("assigning", "waiting")):
+            elif self.state["phase"].startswith(("assigning", "waiting")) or self.state["phase"] in (
+                "autostart_queued",
+                "single_vm_guard_hold",
+            ):
                 self.state["phase"] = "idle"
         self.log("Auto-provisioner enabled." if enabled else "Auto-provisioner paused.")
         self.wake_event.set()

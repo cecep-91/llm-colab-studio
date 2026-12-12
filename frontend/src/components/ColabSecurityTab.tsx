@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  History,
   KeyRound,
   Link2,
   Loader2,
@@ -28,7 +29,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardIcon, CardTitle } from "@/components/ui/card";
 import { Empty } from "@/components/ui/empty";
 import { Input, PasswordInput } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -230,7 +231,10 @@ export function ColabSecurityTab({
         <Card>
           <CardHeader className="pb-3.5">
             <div className="flex items-center justify-between gap-2">
-              <CardTitle>Google Colab Account</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={Link2} />
+                Google Colab Account
+              </CardTitle>
               <Badge variant={connectedEmail ? "success" : "warning"}>
                 {connectedEmail ? "Connected" : "Login Required"}
               </Badge>
@@ -623,7 +627,10 @@ export function ColabSecurityTab({
         <Card>
           <CardHeader className="pb-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle>Administrator Credentials</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={KeyRound} />
+                Admin Password
+              </CardTitle>
               <Badge variant="outline" className="font-mono text-[11px] max-w-full truncate">
                 <ShieldCheck className="size-3 shrink-0" />
                 <span className="truncate">{viewer.email}</span>
@@ -707,7 +714,10 @@ export function ColabSecurityTab({
       {/* PostgreSQL Security Audit Log */}
       <Card>
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3.5">
-          <CardTitle>PostgreSQL Audit Trail</CardTitle>
+          <CardTitle className="flex items-center gap-2.5">
+            <CardIcon icon={History} />
+            Audit Trail
+          </CardTitle>
           <Badge variant="outline" className="font-mono text-[10px]">
             PostgreSQL 17 · Immutable
           </Badge>
@@ -717,7 +727,7 @@ export function ColabSecurityTab({
             <Empty
               icon={ShieldCheck}
               title="No administrative actions logged yet"
-              description="OAuth logins, configuration updates, deployments, and runtime stop events are recorded automatically."
+              description="Logins, config changes, deploys, and stops appear here."
             />
           ) : (
             <>

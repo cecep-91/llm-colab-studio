@@ -7,6 +7,8 @@ import {
   FileText,
   FolderOpen,
   HardDrive,
+  History,
+  ListTree,
   Loader2,
   Plug,
   PlugZap,
@@ -25,7 +27,7 @@ import { useCopyFeedback } from "@/lib/useCopyFeedback";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardIcon, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
@@ -87,10 +89,12 @@ function formatPhaseLabel(phase: string): string {
 
 export function DeveloperTab({
   snapshot,
+  probing = false,
   onProbe,
   onToast,
 }: {
   snapshot: AppSnapshot;
+  probing?: boolean;
   onProbe: () => void;
   onToast?: (msg: string, variant?: ToastVariant) => void;
 }) {
@@ -109,7 +113,7 @@ export function DeveloperTab({
   const [sshStatus, setSshStatus] = useState<"disconnected" | "connecting" | "connected">("disconnected");
   const [sshDetail, setSshDetail] = useState<string>("");
   const [termLines, setTermLines] = useState<string[]>([
-    "Colab SSH Console ready. Click Connect SSH to open a pinned root@colab-runtime PTY.",
+    "Press Connect SSH to open a shell on the Colab VM.",
     "",
   ]);
   const [cmdInput, setCmdInput] = useState("");
@@ -237,6 +241,18 @@ export function DeveloperTab({
     };
   }, [disconnectSsh]);
 
+  // Tear the console down when the VM goes away instead of leaving a dead socket "connected".
+  useEffect(() => {
+    if (!activeSession && wsRef.current) disconnectSsh(false);
+  }, [activeSession, disconnectSsh]);
+
+  // Pull fresh process/log detail as soon as a probe the user started finishes.
+  const wasProbingRef = useRef(probing);
+  useEffect(() => {
+    if (wasProbingRef.current && !probing) void fetchDevState(false);
+    wasProbingRef.current = probing;
+  }, [probing, fetchDevState]);
+
   const sendResize = useCallback((ws: WebSocket) => {
     const el = termPreRef.current;
     if (!el || ws.readyState !== WebSocket.OPEN) return;
@@ -360,7 +376,7 @@ export function DeveloperTab({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">Developer Console &amp; Live Runtime View</h2>
+            <h2 className="text-sm font-semibold text-foreground">Live Runtime</h2>
             <Badge variant="outline" className="font-mono text-[10px]">
               {engineDisplay.badge}
             </Badge>
@@ -379,9 +395,6 @@ export function DeveloperTab({
               {formatPhaseLabel(phase)}
             </Badge>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Unfiltered bootstrap &amp; engine logs, active Colab processes, workspace cache, backend CLI traces, and direct SSH console.
-          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground cursor-pointer">
@@ -402,14 +415,11 @@ export function DeveloperTab({
             type="button"
             size="sm"
             variant="secondary"
-            disabled={!activeSession}
-            onClick={() => {
-              onProbe();
-              window.setTimeout(() => void fetchDevState(false), 1800);
-            }}
+            disabled={!activeSession || probing}
+            onClick={onProbe}
           >
-            <Activity className="size-3.5" />
-            Probe VM Now
+            {probing ? <Loader2 className="size-3.5 animate-spin" /> : <Activity className="size-3.5" />}
+            {probing ? "Probing..." : "Probe VM Now"}
           </Button>
         </div>
       </div>
@@ -425,7 +435,7 @@ export function DeveloperTab({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Card className="p-3.5 flex flex-col gap-1">
           <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>Colab Assignment</span>
+            <span>Assignment</span>
             <Cpu className="size-3.5" />
           </div>
           <div className="font-mono text-sm font-semibold text-foreground truncate">
@@ -438,7 +448,7 @@ export function DeveloperTab({
 
         <Card className="p-3.5 flex flex-col gap-1">
           <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>Tracked PID (/content/vllm.pid)</span>
+            <span title="/content/vllm.pid">Engine PID</span>
             <Badge variant={dev?.vllm_ready ? "success" : dev?.vllm_alive ? "warning" : "outline"} className="text-[10px]">
               {dev?.vllm_ready ? "ready" : dev?.vllm_alive ? "running" : "idle"}
             </Badge>
@@ -447,13 +457,13 @@ export function DeveloperTab({
             {dev?.vllm_pid != null ? `PID ${dev.vllm_pid}` : "—"}
           </div>
           <div className="font-mono text-[11px] text-muted-foreground truncate" title={dev?.vllm_cmdline || ""}>
-            {dev?.vllm_cmdline || "No engine or bootstrap runner active"}
+            {dev?.vllm_cmdline || "Not running"}
           </div>
         </Card>
 
         <Card className="p-3.5 flex flex-col gap-1">
           <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>Last Keep-Alive Probe</span>
+            <span>Keep-Alive</span>
             <Badge
               variant={keepalive.status === "healthy" ? "success" : keepalive.status === "busy_compiling" ? "warning" : "outline"}
               className="text-[10px]"
@@ -472,7 +482,7 @@ export function DeveloperTab({
 
         <Card className="p-3.5 flex flex-col gap-1">
           <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>Disk &amp; Cached Venvs</span>
+            <span>Disk</span>
             <HardDrive className="size-3.5" />
           </div>
           <div className="font-mono text-sm font-semibold text-foreground">
@@ -497,8 +507,10 @@ export function DeveloperTab({
         <CardHeader className="pb-3 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-col gap-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <Terminal className="size-4 text-emerald-500 shrink-0" />
-              <CardTitle>Interactive Colab SSH Console</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={Terminal} className="text-success" />
+                SSH Console
+              </CardTitle>
               <Badge
                 variant={sshStatus === "connected" ? "success" : sshStatus === "connecting" ? "warning" : "outline"}
                 className="text-[10px]"
@@ -506,10 +518,7 @@ export function DeveloperTab({
                 {sshStatus === "connected" ? "Connected" : sshStatus === "connecting" ? "Connecting" : "Disconnected"}
               </Badge>
             </div>
-            <CardDescription>
-              Direct PTY via pinned OpenSSH ProxyCommand (<code className="font-mono">root@colab-runtime</code>). Works even while the notebook kernel is busy.
-              {sshDetail ? ` · ${sshDetail}` : ""}
-            </CardDescription>
+            {sshDetail ? <CardDescription className="pl-[38px]">{sshDetail}</CardDescription> : null}
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {sshStatus === "disconnected" ? (
@@ -519,13 +528,19 @@ export function DeveloperTab({
               </Button>
             ) : (
               <>
-                <Button type="button" size="sm" variant="outline" onClick={() => sendRawInput("\x03")}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={sshStatus !== "connected"}
+                  onClick={() => sendRawInput("\x03")}
+                >
                   <Square className="size-3" />
                   Ctrl+C
                 </Button>
                 <Button type="button" size="sm" variant="destructive" onClick={() => disconnectSsh(false)}>
-                  <Plug className="size-3.5" />
-                  Disconnect
+                  {sshStatus === "connecting" ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />}
+                  {sshStatus === "connecting" ? "Cancel" : "Disconnect"}
                 </Button>
               </>
             )}
@@ -621,8 +636,10 @@ export function DeveloperTab({
         <CardHeader className="pb-3 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-col gap-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <ScrollText className="size-4 text-muted-foreground shrink-0" />
-              <CardTitle>Raw Colab Run Logs</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={ScrollText} />
+                Run Logs
+              </CardTitle>
               <Badge
                 variant={streamStatus === "streaming" ? "success" : streamStatus === "connecting" ? "warning" : "outline"}
                 className="font-mono text-[10px]"
@@ -639,9 +656,6 @@ export function DeveloperTab({
                   : formatBytes(dev?.log_size_bytes ?? 0)}
               </Badge>
             </div>
-            <CardDescription>
-              Live bootstrap output (git sync, wheel install, binary SHA-256 check, HuggingFace weight download, tokenizer extraction, and server logs).
-            </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
@@ -711,8 +725,8 @@ export function DeveloperTab({
             {activeLogText ||
               (activeSession
                 ? logSource === "engine"
-                  ? "No /content/polystrata-engine.log output captured yet."
-                  : "No /content/vllm.log lines captured yet. Click Probe VM Now or wait for the next 10s bootstrap poll."
+                  ? "No /content/polystrata-engine.log lines yet."
+                  : "No /content/vllm.log lines yet."
                 : "No active Colab session.")}
           </pre>
         </CardContent>
@@ -724,19 +738,20 @@ export function DeveloperTab({
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Activity className="size-4 text-muted-foreground" />
-                <CardTitle>Active Colab Processes</CardTitle>
+                <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={Activity} />
+                Processes
+              </CardTitle>
               </div>
               <Badge variant="outline" className="font-mono text-[10px]">
                 {processes.length} matched
               </Badge>
             </div>
-            <CardDescription>Live downloaders, compilers, bootstrap runners, and serving binaries on the Colab VM.</CardDescription>
           </CardHeader>
           <CardContent>
             {processes.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
-                {activeSession ? "No active engine, compiler, or downloader processes seen in last probe." : "No active VM."}
+                {activeSession ? "No engine or download processes running." : "No active VM."}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -770,10 +785,11 @@ export function DeveloperTab({
         <Card className="lg:col-span-5">
           <CardHeader className="pb-3">
             <div className="flex items-center gap-2">
-              <FolderOpen className="size-4 text-muted-foreground" />
-              <CardTitle>Colab Workspace (/content)</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={FolderOpen} />
+                Workspace <span className="font-mono text-[11px] font-normal text-muted-foreground">/content</span>
+              </CardTitle>
             </div>
-            <CardDescription>Cached model repositories and top-level runtime files.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3 text-xs">
             {modelDirs.length > 0 ? (
@@ -825,12 +841,14 @@ export function DeveloperTab({
         <Card className="lg:col-span-7">
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between gap-2">
-              <CardTitle>Backend colab-cli Trace</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={ListTree} />
+                colab-cli Trace
+              </CardTitle>
               <Badge variant="outline" className="font-mono text-[10px]">
                 last {cliTrace.length}
               </Badge>
             </div>
-            <CardDescription>Every subprocess issued by the controller with exit code, duration, and scrubbed output.</CardDescription>
           </CardHeader>
           <CardContent>
             {cliTrace.length === 0 ? (
@@ -865,12 +883,14 @@ export function DeveloperTab({
         <Card className="lg:col-span-5">
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between gap-2">
-              <CardTitle>Controller Event Log</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={History} />
+                Event Log
+              </CardTitle>
               <Badge variant="outline" className="font-mono text-[10px]">
                 {events.length} events
               </Badge>
             </div>
-            <CardDescription>Full transition, retry, tunnel, and cost-guard history.</CardDescription>
           </CardHeader>
           <CardContent>
             {events.length === 0 ? (

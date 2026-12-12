@@ -1,6 +1,7 @@
 import type { CostGuardState } from "@/types";
 import { cn } from "@/lib/utils";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ShieldCheck } from "lucide-react";
+import { Card, CardContent, CardHeader, CardIcon, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
@@ -60,7 +61,10 @@ export function CostGuardPanel({
   return (
     <Card>
       <CardHeader className="pb-3.5">
-        <CardTitle>Automation &amp; Cost Guard</CardTitle>
+        <CardTitle className="flex items-center gap-2.5">
+          <CardIcon icon={ShieldCheck} />
+          Automation &amp; Cost Guard
+        </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {/* Auto-recover on startup */}
@@ -73,7 +77,7 @@ export function CostGuardPanel({
               Auto-recover on startup
             </Label>
             <div className="text-xs text-muted-foreground">
-              Resume or provision a GPU automatically when the container starts.
+              Start provisioning when the container boots.
             </div>
             {!canLaunch ? (
               <div className="mt-0.5 text-[11px] text-warning">{launchBlockReason}</div>
@@ -105,7 +109,7 @@ export function CostGuardPanel({
               Keep-alive heartbeat
             </Label>
             <div className="text-xs text-muted-foreground">
-              Ping the remote runtime every 45 seconds so Colab never idles out.
+              Ping every 45s so Colab never idles out.
             </div>
           </div>
           <Switch id="cg-autoping" checked={autoPing} onCheckedChange={onAutoPingChange} />
@@ -120,8 +124,8 @@ export function CostGuardPanel({
               Idle auto-stop
             </Label>
             <div className="text-xs text-muted-foreground">
-              Automatically stop the GPU after sustained inactivity (GPU util &lt; 5%).
-              {hasLiveSession && costGuard ? ` Currently idle: ${costGuard.idle_minutes.toFixed(1)} min.` : ""}
+              Stop when GPU stays under 5%.
+              {hasLiveSession && costGuard ? ` Idle ${costGuard.idle_minutes.toFixed(1)} min.` : ""}
             </div>
           </div>
           <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
@@ -153,8 +157,8 @@ export function CostGuardPanel({
               Max session duration
             </Label>
             <div className="text-xs text-muted-foreground">
-              Stop the GPU automatically after this many hours (0 = unlimited).
-              {hasLiveSession && costGuard ? ` Elapsed: ${costGuard.session_hours.toFixed(2)} hrs.` : ""}
+              0 = unlimited.
+              {hasLiveSession && costGuard ? ` Elapsed ${costGuard.session_hours.toFixed(2)} hrs.` : ""}
             </div>
           </div>
           <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
@@ -187,8 +191,8 @@ export function CostGuardPanel({
               Per-session CU spend cap
             </Label>
             <div className="text-xs text-muted-foreground">
-              Stop the GPU if a single session spends this many Compute Units (0 = unlimited).
-              {hasLiveSession && costGuard ? ` Session spend: ${costGuard.session_cu_spent.toFixed(2)} CU.` : ""}
+              0 = unlimited.
+              {hasLiveSession && costGuard ? ` Spent ${costGuard.session_cu_spent.toFixed(2)} CU.` : ""}
             </div>
           </div>
           <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
@@ -220,7 +224,7 @@ export function CostGuardPanel({
               Stop GPU at low Compute Unit floor
             </Label>
             <div className="text-xs text-muted-foreground">
-              Automatically release the VM when remaining credits fall below threshold.
+              Release the VM below this balance.
             </div>
           </div>
           <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">

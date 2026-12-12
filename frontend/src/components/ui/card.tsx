@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn("rounded-xl border border-border bg-card text-card-foreground shadow-2xs", className)}
+      className={cn("surface-card rounded-xl border border-border bg-card text-card-foreground", className)}
       {...props}
     />
   );
@@ -16,6 +16,27 @@ export function CardHeader({ className, ...props }: React.HTMLAttributes<HTMLDiv
 
 export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
   return <h3 className={cn("text-sm font-semibold leading-snug tracking-tight", className)} {...props} />;
+}
+
+/** Small icon chip that anchors a card title, so sections can be scanned without reading. */
+export function CardIcon({
+  icon: Icon,
+  className,
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  className?: string;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/70 text-muted-foreground",
+        className
+      )}
+    >
+      <Icon className="size-3.5" />
+    </span>
+  );
 }
 
 export function CardDescription({ className, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {

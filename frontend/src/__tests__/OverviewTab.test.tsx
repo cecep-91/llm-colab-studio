@@ -136,3 +136,77 @@ describe("OverviewTab billing safety and UX fixes", () => {
     });
   });
 });
+
+describe("OverviewTab action feedback for background work", () => {
+  const session = { name: "llm-studio", endpoint: "m-s-qa", hardware: "G4", region: "us-east1" };
+  const pending = { refresh: false, ping: false, deploy: false, stop_session: false };
+
+  function renderWith(
+    stateOverrides: Record<string, unknown>,
+    opts: { busyAction?: string | null; pendingActions?: typeof pending } = {}
+  ) {
+    const base = createSnapshot();
+    const snapshot = createSnapshot({
+      config: { session_name: "llm-studio" },
+      state: { ...base.state, account: { email: "colab@example.com" }, ...stateOverrides },
+    });
+    const noop = vi.fn();
+    render(
+      <TooltipProvider>
+        <OverviewTab
+          snapshot={snapshot}
+          busyAction={opts.busyAction ?? null}
+          pendingActions={opts.pendingActions}
+          onToggleAuto={noop}
+          onRestartEngine={noop}
+          onStopModel={noop}
+          onStopInstance={noop}
+          onRefresh={noop}
+          onToast={noop}
+        />
+      </TooltipProvider>
+    );
+  }
+
+  it("shows a stopping state (not 'Runtime Standby') and locks Stop Instance while the VM stop runs", () => {
+    renderWith({ phase: "stopping", sessions: [session] });
+    expect(screen.getAllByText("Stopping GPU Instance").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Runtime Standby")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Stopping GPU/i })).toBeDisabled();
+  });
+
+  it("keeps Stop Instance busy after the POST returned while the server still reports stop_session pending", () => {
+    renderWith(
+      { phase: "idle", sessions: [session] },
+      { pendingActions: { ...pending, stop_session: true } }
+    );
+    expect(screen.getByRole("button", { name: /Stopping GPU/i })).toBeDisabled();
+  });
+
+  it("labels an idle untracked GPU session as billing instead of standby", () => {
+    renderWith({ phase: "idle", sessions: [{ ...session, name: "?" }] });
+    expect(screen.getAllByText("Untracked GPU Running").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Runtime Standby")).not.toBeInTheDocument();
+  });
+
+  it("explains a low compute unit pause", () => {
+    renderWith({ phase: "paused_low_cu", sessions: [] });
+    expect(screen.getAllByText("Paused: Low Compute Units").length).toBeGreaterThan(0);
+  });
+
+  it("disables Sync and shows progress while a refresh is still running server-side", () => {
+    renderWith({ phase: "idle", sessions: [] }, { pendingActions: { ...pending, refresh: true } });
+    expect(screen.getByRole("button", { name: /Syncing/i })).toBeDisabled();
+  });
+
+  it("shows Pausing... on Pause Provisioner while the auto toggle is in flight", () => {
+    renderWith({ phase: "assigning_G4", auto_enabled: true, sessions: [] }, { busyAction: "auto" });
+    expect(screen.getByRole("button", { name: /Pausing/i })).toBeDisabled();
+  });
+
+  it("locks Stop Instance while stopping_engine is running after reload", () => {
+    renderWith({ phase: "stopping_engine", sessions: [session] });
+    expect(screen.getByRole("button", { name: /Stopping\.\.\./i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Stop Instance/i })).toBeDisabled();
+  });
+});

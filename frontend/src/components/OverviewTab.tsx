@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  Activity,
   AlertTriangle,
+  Cable,
   Check,
   Copy,
   ExternalLink,
@@ -22,12 +24,13 @@ import {
   Wallet,
   Zap,
 } from "lucide-react";
-import type { AppSnapshot, EngineId } from "@/types";
+import type { AppSnapshot, EngineId, PendingActions } from "@/types";
 import { apiRequest } from "@/lib/api";
 import {
   formatTierBadge,
   getEngineDisplay,
   hasActiveSession,
+  NO_PENDING_ACTIONS,
   posixSingleQuote,
 } from "@/lib/format";
 import type { ToastVariant } from "@/lib/toast";
@@ -42,9 +45,9 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
+import { FocusTile, FocusTileDetails, FocusTileRow } from "@/components/ui/focus-tile";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { DynamicTileRow } from "@/components/ui/dynamic-tile";
+import { Card, CardContent, CardHeader, CardIcon, CardTitle } from "@/components/ui/card";
 import { Empty } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import {
@@ -80,44 +83,53 @@ function humanPhase(
   phase: string,
   vllmReady: boolean,
   autoEnabled: boolean,
-  engineShort: string
+  engineShort: string,
+  session: { active: boolean; untracked: boolean } = { active: false, untracked: false }
 ): {
   title: string;
   subtitle: string;
   tone: "success" | "warning" | "default";
 } {
+  // Checked first: the VM (and even the engine) stay listed until `colab stop` finishes.
+  if (phase === "stopping") {
+    return {
+      title: "Stopping GPU Instance",
+      subtitle: "Billing ends once Colab confirms.",
+      tone: "warning",
+    };
+  }
   if (vllmReady || phase === "serving") {
     return {
       title: "Runtime Online",
-      subtitle: `Accepting streaming OpenAI-compatible requests via ${engineShort} over encrypted SSH & TLS proxy.`,
+      subtitle: `OpenAI-compatible API ready via ${engineShort}.`,
       tone: "success",
     };
   }
   if (phase === "loading_model" || phase === "bootstrapping_vllm" || phase === "bootstrapping_engine") {
     return {
       title: `Loading Weights into ${engineShort}`,
-      subtitle: "Installing engine dependencies, downloading weights, or loading model layers into memory.",
+      subtitle: "Installing, downloading, or loading the model.",
       tone: "warning",
     };
   }
   if (phase === "stopping_engine") {
     return {
       title: `Stopping ${engineShort}`,
-      subtitle: "Terminating the model process and freeing GPU VRAM. Your Colab GPU VM stays allocated.",
+      subtitle: "Freeing VRAM. The GPU stays allocated.",
       tone: "warning",
     };
   }
   if (phase === "engine_stopped") {
     return {
       title: "Model Server Stopped (GPU Warm)",
-      subtitle: "Your Colab GPU VM is still running with 0% VRAM allocated. Deploy a model or switch settings anytime.",
+      subtitle: "GPU still allocated. Start a model anytime.",
       tone: "default",
     };
   }
   if (phase === "deploy_failed") {
     return {
       title: `${engineShort} Launch Failed`,
-      subtitle: "Check the Activity Feed or Telemetry & GPU logs, adjust settings if needed, then deploy again.",
+      subtitle: "See Activity or Developer logs, then retry.",
       tone: "warning",
     };
   }
@@ -125,34 +137,62 @@ function humanPhase(
     const gpu = phase.replace("assigning_", "");
     return {
       title: `Requesting ${gpu} GPU Slot`,
-      subtitle: "Negotiating dedicated accelerator allocation with Google Colab.",
+      subtitle: "Waiting for Colab to assign a GPU.",
       tone: "warning",
     };
   }
   if (phase === "tos_acceptance_required") {
     return {
       title: "Colab ToS Acceptance Required",
-      subtitle: "Open Google Colab once in a browser to accept Terms of Service, then check again.",
+      subtitle: "Accept the Terms once in Colab, then check again.",
       tone: "warning",
     };
   }
   if (phase === "stopped_cost_guard") {
     return {
       title: "Stopped by Cost Guard",
-      subtitle: "Runtime was automatically released by your idle, duration, or CU spend limit.",
+      subtitle: "An idle, duration, or spend limit released the GPU.",
       tone: "default",
+    };
+  }
+  if (phase === "paused_low_cu") {
+    return {
+      title: "Paused: Low Compute Units",
+      subtitle: "Balance is below your CU floor. Top up or lower it.",
+      tone: "warning",
+    };
+  }
+  if (phase === "single_vm_guard_hold") {
+    return {
+      title: "Waiting on Existing Colab VM",
+      subtitle: "Another VM is active. Retrying automatically.",
+      tone: "warning",
+    };
+  }
+  if (session.untracked) {
+    return {
+      title: "Untracked GPU Running",
+      subtitle: "A VM outside this dashboard is billing CU.",
+      tone: "warning",
     };
   }
   if (phase === "waiting_retry" || autoEnabled) {
     return {
       title: "Auto-Provisioner Armed",
-      subtitle: "Monitoring GPU availability and automatically recovering active sessions.",
+      subtitle: "Watching for a free GPU.",
+      tone: "warning",
+    };
+  }
+  if (session.active) {
+    return {
+      title: "GPU Allocated · No Model",
+      subtitle: `Billing CU, but ${engineShort} is not running.`,
       tone: "warning",
     };
   }
   return {
     title: "Runtime Standby",
-    subtitle: "No active GPU session is billed right now. Launch runtime whenever you are ready.",
+    subtitle: "No GPU is billing right now.",
     tone: "default",
   };
 }
@@ -160,6 +200,7 @@ function humanPhase(
 export function OverviewTab({
   snapshot,
   busyAction,
+  pendingActions = NO_PENDING_ACTIONS,
   onToggleAuto,
   onRestartEngine,
   onStopModel,
@@ -169,6 +210,7 @@ export function OverviewTab({
 }: {
   snapshot: AppSnapshot;
   busyAction: string | null;
+  pendingActions?: PendingActions;
   onToggleAuto: (enabled: boolean) => void;
   onRestartEngine: () => void;
   onStopModel: () => void;
@@ -177,6 +219,21 @@ export function OverviewTab({
   onToast: (msg: string, variant?: ToastVariant) => void;
 }) {
   const { copiedKey, copy: copyWithFeedback } = useCopyFeedback<string>();
+  // Launch and Pause share one spot, so a quick second click used to undo the first. Hold both briefly.
+  const [toggleCooling, setToggleCooling] = useState(false);
+  const toggleCoolTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (toggleCoolTimer.current !== null) window.clearTimeout(toggleCoolTimer.current);
+  }, []);
+  const toggleAuto = (enabled: boolean) => {
+    if (toggleCooling) return;
+    setToggleCooling(true);
+    toggleCoolTimer.current = window.setTimeout(() => {
+      toggleCoolTimer.current = null;
+      setToggleCooling(false);
+    }, 1500);
+    onToggleAuto(enabled);
+  };
   const [stopOpen, setStopOpen] = useState(false);
   const [oauthOpen, setOauthOpen] = useState(false);
   const [linkedEmail, setLinkedEmail] = useState<string | null>(null);
@@ -284,7 +341,17 @@ export function OverviewTab({
     "http://localhost:8000/v1";
   const servedAlias = config.served_model_name || "qwen4-35b-a3b";
   const liveLoadedAlias = state.remote.models?.[0] || servedAlias;
-  const phaseMeta = humanPhase(state.phase, isReady, state.auto_enabled, engineMeta.short);
+  const untrackedSession = Boolean(mismatchedSession && (!mismatchedSession.name || mismatchedSession.name === "?"));
+  const phaseMeta = humanPhase(state.phase, isReady, state.auto_enabled, engineMeta.short, {
+    active: hasSession,
+    untracked: untrackedSession,
+  });
+  // Background actions keep running after their POST returns; mirror server-side pending state.
+  const stoppingInstance = busyAction === "stop" || pendingActions.stop_session || state.phase === "stopping";
+  const stoppingModel = busyAction === "stop-engine" || state.phase === "stopping_engine";
+  const deploying = busyAction === "deploy" || pendingActions.deploy;
+  const syncing = busyAction === "refresh" || pendingActions.refresh;
+  const actionsLocked = busyAction !== null || stoppingInstance || stoppingModel;
 
   async function copyValue(key: string, text: string, label: string) {
     const ok = await copyWithFeedback(key, text);
@@ -343,6 +410,46 @@ export function OverviewTab({
     `  -d ${posixSingleQuote(curlPayload)}`,
   ].join("\n");
 
+  const loopbackUrl = /\/\/(127\.0\.0\.1|localhost)(:|\/)/.test(baseUrl);
+  // Label | value | note, one line each, so values and notes line up in their own columns.
+  const setupRows: { label: string; value: string; note: ReactNode; noteTitle?: string }[] = [
+    { label: "Provider", value: "OpenAI Compatible", note: "Roo Code, Cline, Continue, Cursor, any SDK" },
+    {
+      label: "Base URL",
+      value: baseUrl,
+      note: (
+        <>
+          Keep <span className="font-mono">/v1</span>
+          {loopbackUrl ? " · loopback, this machine only" : "; clients add /chat/completions"}
+        </>
+      ),
+      noteTitle: loopbackUrl
+        ? "Loopback address: only this machine can reach it. For other devices, use an SSH tunnel or set PUBLIC_PROXY_URL behind Traefik."
+        : undefined,
+    },
+    { label: "Model ID", value: servedAlias, note: "Exact name, anything else returns 404" },
+    env.has_vllm_api_key
+      ? { label: "API key", value: "VLLM_API_KEY", note: "From the server .env, sent as Bearer" }
+      : { label: "API key", value: "none", note: "Any placeholder (sk-local) if required" },
+    {
+      label: "Limits",
+      value: `${config.max_model_len.toLocaleString()} tokens`,
+      note: `per request · ${config.max_num_seqs} at a time, rest queue`,
+    },
+  ];
+  const pythonSnippet = [
+    "from openai import OpenAI",
+    "",
+    `client = OpenAI(base_url="${baseUrl}", api_key="${env.has_vllm_api_key ? "<VLLM_API_KEY>" : "sk-local"}")`,
+    "stream = client.chat.completions.create(",
+    `    model="${servedAlias}",`,
+    '    messages=[{"role": "user", "content": "Hello!"}],',
+    "    stream=True,",
+    ")",
+    "for chunk in stream:",
+    '    print(chunk.choices[0].delta.content or "", end="", flush=True)',
+  ].join("\n");
+
   return (
     <div className="flex flex-col gap-6">
       {/* Alert banner when first-time Google Colab ToS acceptance is required */}
@@ -355,9 +462,7 @@ export function OverviewTab({
             <div className="flex flex-col gap-1">
               <AlertTitle>Google Colab Terms of Service Acceptance Required</AlertTitle>
               <AlertDescription>
-                Auto-provisioning has been paused because this Google Colab account appears to require accepting
-                Google Colab&apos;s Terms of Service on the web first. Open Google Colab once in your browser, accept
-                the prompt, then click Check Again.
+                Provisioning is paused. Open Colab once, accept the prompt, then Check Again.
               </AlertDescription>
               {state.colab_tos_detail ? (
                 <p className="font-mono text-[11px] text-warning break-words">
@@ -383,11 +488,11 @@ export function OverviewTab({
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || syncing}
                 onClick={onRefresh}
               >
-                <RefreshCw className="size-3.5" />
-                Check Again
+                <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
+                {syncing ? "Checking..." : "Check Again"}
               </Button>
             </ActionTooltip>
           </div>
@@ -404,8 +509,7 @@ export function OverviewTab({
             <div className="flex flex-col gap-0.5">
               <AlertTitle>Google Colab Account Not Connected</AlertTitle>
               <AlertDescription>
-                Sign in with your Google Colab account via OAuth2 PKCE to verify GPU eligibility,
-                inspect compute balance, and launch {engineMeta.short} directly from this dashboard.
+                Sign in to check GPU access and launch {engineMeta.short}.
               </AlertDescription>
             </div>
           </div>
@@ -460,13 +564,13 @@ export function OverviewTab({
       {/* Elevated Technical Command Hero */}
       <Card
         className={cn(
-          "bg-card-elevated shadow-xs overflow-hidden",
-          phaseMeta.tone === "success" && "border-t-2 border-t-success",
-          phaseMeta.tone === "warning" && "border-t-2 border-t-warning"
+          "bg-card-elevated overflow-hidden",
+          phaseMeta.tone === "success" && "hero-tone-success",
+          phaseMeta.tone === "warning" && "hero-tone-warning"
         )}
       >
-        <div className="flex flex-col gap-3.5 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-col gap-1.5 min-w-0">
+        <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-2 min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge variant={phaseMeta.tone}>
                 <span
@@ -502,15 +606,10 @@ export function OverviewTab({
               ) : null}
               <Badge variant={tierMeta.variant} className="text-[11px]">{tierMeta.label}</Badge>
             </div>
-            <h2 className="text-base font-semibold tracking-tight truncate">{heroTitle}</h2>
-            {state.phase === "deploy_failed" ||
-            state.phase === "tos_acceptance_required" ||
-            state.phase === "stopped_cost_guard" ||
-            state.phase === "loading_model" ||
-            state.phase === "bootstrapping_vllm" ||
-            state.phase === "bootstrapping_engine" ? (
+            <div className="min-w-0">
+              <h2 className="text-lg font-semibold tracking-tight truncate">{heroTitle}</h2>
               <p className="text-xs text-muted-foreground">{phaseMeta.subtitle}</p>
-            ) : null}
+            </div>
           </div>
 
           {/* State-exclusive runtime lifecycle controls */}
@@ -527,15 +626,15 @@ export function OverviewTab({
                 >
                   <Button
                     variant="secondary"
-                    disabled={busyAction !== null || !canLaunch}
+                    disabled={actionsLocked || deploying || stoppingModel || !canLaunch}
                     onClick={onRestartEngine}
                   >
-                    {busyAction === "deploy" ? (
+                    {deploying ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <RotateCcw className="h-3.5 w-3.5" />
                     )}
-                    {busyAction === "deploy" ? `Restarting ${engineMeta.short}...` : `Restart ${engineMeta.short}`}
+                    {deploying ? `Restarting ${engineMeta.short}...` : `Restart ${engineMeta.short}`}
                   </Button>
                 </ActionTooltip>
                 <ActionTooltip
@@ -544,15 +643,15 @@ export function OverviewTab({
                 >
                   <Button
                     variant="outline"
-                    disabled={busyAction !== null}
+                    disabled={actionsLocked || stoppingModel}
                     onClick={onStopModel}
                   >
-                    {busyAction === "stop-engine" ? (
+                    {stoppingModel ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Square className="h-3.5 w-3.5" />
                     )}
-                    Stop Model
+                    {stoppingModel ? "Stopping..." : "Stop Model"}
                   </Button>
                 </ActionTooltip>
               </>
@@ -566,17 +665,21 @@ export function OverviewTab({
                     <Button
                       variant="secondary"
                       className="w-full sm:w-auto"
-                      disabled={busyAction !== null}
-                      onClick={() => onToggleAuto(false)}
+                      disabled={actionsLocked || toggleCooling}
+                      onClick={() => toggleAuto(false)}
                     >
-                      <Pause className="size-3.5" />
-                      Pause Provisioner
+                      {busyAction === "auto" ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Pause className="size-3.5" />
+                      )}
+                      {busyAction === "auto" ? "Pausing..." : "Pause Provisioner"}
                     </Button>
                   </ActionTooltip>
                 ) : null}
 
                 {hasSession ? (
-                  busyAction === "deploy" ? (
+                  deploying ? (
                     <Button disabled>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       Starting {engineMeta.short}...
@@ -591,15 +694,15 @@ export function OverviewTab({
                     >
                       <Button
                         variant="outline"
-                        disabled={busyAction !== null || state.phase === "stopping_engine"}
+                        disabled={actionsLocked || stoppingModel}
                         onClick={onStopModel}
                       >
-                        {busyAction === "stop-engine" || state.phase === "stopping_engine" ? (
+                        {stoppingModel ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Square className="h-3.5 w-3.5" />
                         )}
-                        Stop Model
+                        {stoppingModel ? "Stopping..." : "Stop Model"}
                       </Button>
                     </ActionTooltip>
                   ) : !state.auto_enabled ? (
@@ -612,7 +715,7 @@ export function OverviewTab({
                       wrap
                     >
                       <Button
-                        disabled={busyAction !== null || !canLaunch}
+                        disabled={actionsLocked || !canLaunch}
                         onClick={onRestartEngine}
                       >
                         <Play className="h-3.5 w-3.5" />
@@ -630,8 +733,8 @@ export function OverviewTab({
                     wrap
                   >
                     <Button
-                      disabled={busyAction !== null || !canLaunch}
-                      onClick={() => onToggleAuto(true)}
+                      disabled={actionsLocked || toggleCooling || !canLaunch}
+                      onClick={() => toggleAuto(true)}
                     >
                       {busyAction === "auto" ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -652,9 +755,13 @@ export function OverviewTab({
                   wrap
                 >
                   <AlertDialogTrigger asChild>
-                    <Button variant="destructive" className="w-full sm:w-auto" disabled={busyAction !== null}>
-                      <Power className="size-3.5" />
-                      Stop Instance
+                    <Button variant="destructive" className="w-full sm:w-auto" disabled={actionsLocked}>
+                      {stoppingInstance ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Power className="size-3.5" />
+                      )}
+                      {stoppingInstance ? "Stopping GPU..." : "Stop Instance"}
                     </Button>
                   </AlertDialogTrigger>
                 </ActionTooltip>
@@ -693,9 +800,7 @@ export function OverviewTab({
             ].map((step) => (
               <div key={step.label} className="flex items-center gap-2 min-w-0">
                 <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    step.done ? "bg-emerald-500" : "bg-amber-500/75"
-                  }`}
+                  className={cn("h-1.5 w-1.5 shrink-0 rounded-full", step.done ? "bg-success" : "bg-warning/75")}
                 />
                 <span className={`truncate font-mono text-[11px] ${step.done ? "text-foreground font-medium" : "text-muted-foreground"}`}>
                   {step.label}
@@ -707,207 +812,178 @@ export function OverviewTab({
       </Card>
 
       {/* 4 Compact Horizontal Dynamic Tiling KPI Cards (zero empty void at rest, side-drawer unfolds on hover at xl+) */}
-      <DynamicTileRow count={4} expandedWeight={1.68} compressedWeight={0.77} data-dynamic-tiles="overview-kpis">
-        {(_active, tileProps) => (
-          <>
-            {/* Tile 1: Served Model */}
-            <div
-              tabIndex={0}
-              data-tile="model"
-              {...tileProps(0)}
-              className="dtile-card rounded-xl border border-border bg-card px-4 py-3 xl:h-[78px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <div className="dtile-split">
-                <div className="dtile-main">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                    <span className="font-medium truncate">Model</span>
-                    <Sparkles className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                  </div>
-                  <div className="mt-1 flex items-center gap-1.5 min-w-0">
-                    <span className="text-lg font-semibold font-mono tracking-tight truncate">{servedAlias}</span>
-                    <Badge variant="outline" className="shrink-0 whitespace-nowrap font-mono text-[10px] px-1.5 py-0">
-                      {precisionText}
-                    </Badge>
-                  </div>
-                </div>
-                <div className="dtile-aside space-y-1 text-[11px] text-muted-foreground">
-                  <div className="font-mono text-foreground truncate" title={config.model}>
-                    {config.model}
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span>{isReady && liveLoadedAlias !== servedAlias ? "Reloading" : "Engine"}</span>
-                    <span className="font-mono text-foreground truncate">
-                      {isReady && liveLoadedAlias !== servedAlias ? liveLoadedAlias : engineMeta.badge}
-                    </span>
-                  </div>
-                </div>
-              </div>
+      <FocusTileRow data-kpi-row="overview-kpis">
+        {/* Tile 1: Served Model */}
+        <FocusTile data-tile="model" label="Model">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="font-medium truncate">Model</span>
+              <Sparkles className="h-3.5 w-3.5 shrink-0 opacity-70" />
             </div>
+            <div className="mt-1 flex items-center gap-1.5 min-w-0">
+              <span className="text-lg font-semibold font-mono tracking-tight truncate">{servedAlias}</span>
+              <Badge variant="outline" className="focus-aside shrink-0 whitespace-nowrap font-mono text-[10px] px-1.5 py-0">
+                {precisionText}
+              </Badge>
+            </div>
+          </div>
+          <FocusTileDetails className="space-y-1 text-[11px] text-muted-foreground">
+            <div className="font-mono text-foreground truncate" title={config.model}>
+              {config.model}
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span>{isReady && liveLoadedAlias !== servedAlias ? "Reloading" : "Engine"}</span>
+              <span className="font-mono text-foreground truncate">
+                {isReady && liveLoadedAlias !== servedAlias ? liveLoadedAlias : engineMeta.badge}
+              </span>
+            </div>
+          </FocusTileDetails>
+        </FocusTile>
 
-            {/* Tile 2: Capacity & Context */}
-            <div
-              tabIndex={0}
-              data-tile="capacity"
-              {...tileProps(1)}
-              className="dtile-card rounded-xl border border-border bg-card px-4 py-3 xl:h-[78px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <div className="dtile-split">
-                <div className="dtile-main">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                    <span className="font-medium truncate">Capacity</span>
-                    <Users className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                  </div>
-                  <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
-                    <span className="text-xl font-semibold tabular-nums">{config.max_num_seqs}u</span>
-                    <span className="font-mono text-xs text-muted-foreground whitespace-nowrap">
-                      @ {Math.round(config.max_model_len / 1024)}K
-                    </span>
-                  </div>
-                </div>
-                <div className="dtile-aside space-y-1 text-[11px] text-muted-foreground">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate">{isConcurrencyAutoKnown ? "Auto KV" : "Manual KV"}</span>
-                    <span className="font-mono text-foreground whitespace-nowrap">
-                      {concurrency.known !== false && concurrency.kv_per_session_gib != null
-                        ? `${concurrency.kv_per_session_gib} GiB/u`
-                        : "Unverified"}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate">KV pool</span>
-                    <span className="font-mono text-foreground whitespace-nowrap">
-                      {concurrency.known !== false && concurrency.kv_pool_gib != null
-                        ? `${concurrency.kv_pool_gib} GiB`
-                        : "-"}
-                    </span>
-                  </div>
-                </div>
-              </div>
+        {/* Tile 2: Capacity & Context */}
+        <FocusTile data-tile="capacity" label="Capacity">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="font-medium truncate">Capacity</span>
+              <Users className="h-3.5 w-3.5 shrink-0 opacity-70" />
             </div>
+            <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
+              <span className="text-xl font-semibold tabular-nums">{config.max_num_seqs}u</span>
+              <span className="focus-aside font-mono text-xs text-muted-foreground whitespace-nowrap">
+                @ {Math.round(config.max_model_len / 1024)}K
+              </span>
+            </div>
+          </div>
+          <FocusTileDetails className="space-y-1 text-[11px] text-muted-foreground">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate">{isConcurrencyAutoKnown ? "Auto KV" : "Manual KV"}</span>
+              <span className="font-mono text-foreground whitespace-nowrap">
+                {concurrency.known !== false && concurrency.kv_per_session_gib != null
+                  ? `${concurrency.kv_per_session_gib} GiB/u`
+                  : "Unverified"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate">KV pool</span>
+              <span className="font-mono text-foreground whitespace-nowrap">
+                {concurrency.known !== false && concurrency.kv_pool_gib != null
+                  ? `${concurrency.kv_pool_gib} GiB`
+                  : "-"}
+              </span>
+            </div>
+          </FocusTileDetails>
+        </FocusTile>
 
-            {/* Tile 3: Compute Runway */}
-            <div
-              tabIndex={0}
-              data-tile="runway"
-              {...tileProps(2)}
-              className="dtile-card rounded-xl border border-border bg-card px-4 py-3 xl:h-[78px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <div className="dtile-split">
-                <div className="dtile-main">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                    <span className="font-medium truncate">Runway</span>
-                    <Wallet className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                  </div>
-                  <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
-                    {hasSession && state.usage.estimated_hours_left != null ? (
-                      <span className="text-xl font-semibold tabular-nums truncate">
-                        ~{Math.round(state.usage.estimated_hours_left)}h
-                      </span>
-                    ) : state.usage.balance_cu != null ? (
-                      <span className="text-xl font-semibold tabular-nums truncate">
-                        {state.usage.balance_cu.toFixed(0)} CU
-                      </span>
-                    ) : (
-                      <span className="text-base font-medium text-muted-foreground truncate">
-                        {colabEmail ? "Syncing" : "Not linked"}
-                      </span>
-                    )}
-                    {hasSession && state.usage.usage_rate_hr != null ? (
-                      <span className="font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-                        {state.usage.rate_estimated ? "~" : ""}
-                        {state.usage.usage_rate_hr.toFixed(2)}/hr
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-                <div className="dtile-aside space-y-1 text-[11px] text-muted-foreground">
-                  <div className="flex items-center justify-between gap-2">
-                    <span>Balance</span>
-                    <span className="font-mono text-foreground tabular-nums whitespace-nowrap">
-                      {state.usage.balance_cu != null ? `${state.usage.balance_cu.toFixed(1)} CU` : "Syncing"}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span>Burn · Floor</span>
-                    <span className="font-mono text-foreground tabular-nums truncate">
-                      {hasSession && state.usage.usage_rate_hr != null
-                        ? `${state.usage.rate_estimated ? "~" : ""}${state.usage.usage_rate_hr.toFixed(2)}/hr`
-                        : "Idle"}
-                      {config.auto_stop_on_floor ? ` · ${config.min_cu_floor}` : ""}
-                    </span>
-                  </div>
-                </div>
-              </div>
+        {/* Tile 3: Compute Runway */}
+        <FocusTile data-tile="runway" label="Runway">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="font-medium truncate">Runway</span>
+              <Wallet className="h-3.5 w-3.5 shrink-0 opacity-70" />
             </div>
+            <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
+              {hasSession && state.usage.estimated_hours_left != null ? (
+                <span className="text-xl font-semibold tabular-nums truncate">
+                  ~{Math.round(state.usage.estimated_hours_left)}h
+                </span>
+              ) : state.usage.balance_cu != null ? (
+                <span className="text-xl font-semibold tabular-nums truncate">
+                  {state.usage.balance_cu.toFixed(0)} CU
+                </span>
+              ) : (
+                <span className="text-base font-medium text-muted-foreground truncate">
+                  {colabEmail ? "Syncing" : "Not linked"}
+                </span>
+              )}
+              {hasSession && state.usage.usage_rate_hr != null ? (
+                <span className="focus-aside font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                  {state.usage.rate_estimated ? "~" : ""}
+                  {state.usage.usage_rate_hr.toFixed(2)}/hr
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <FocusTileDetails className="space-y-1 text-[11px] text-muted-foreground">
+            <div className="flex items-center justify-between gap-2">
+              <span>Balance</span>
+              <span className="font-mono text-foreground tabular-nums whitespace-nowrap">
+                {state.usage.balance_cu != null ? `${state.usage.balance_cu.toFixed(1)} CU` : "Syncing"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span>Burn · Floor</span>
+              <span className="font-mono text-foreground tabular-nums truncate">
+                {hasSession && state.usage.usage_rate_hr != null
+                  ? `${state.usage.rate_estimated ? "~" : ""}${state.usage.usage_rate_hr.toFixed(2)}/hr`
+                  : "Idle"}
+                {config.auto_stop_on_floor ? ` · ${config.min_cu_floor}` : ""}
+              </span>
+            </div>
+          </FocusTileDetails>
+        </FocusTile>
 
-            {/* Tile 4: Runtime & Speed */}
-            <div
-              tabIndex={0}
-              data-tile="runtime"
-              {...tileProps(3)}
-              className="dtile-card rounded-xl border border-border bg-card px-4 py-3 xl:h-[78px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <div className="dtile-split">
-                <div className="dtile-main">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                    <span className="font-medium truncate">Runtime</span>
-                    {hasSession && measuredTps != null ? (
-                      <Gauge className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                    ) : (
-                      <Zap className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                    )}
-                  </div>
-                  <div className="mt-1 flex items-center justify-between gap-1.5 min-w-0">
-                    <span className="text-xl font-semibold tabular-nums truncate">
-                      {hasSession ? formatDuration(state.remote.vm?.uptime_sec) : "Standby"}
-                    </span>
-                    {hasSession && measuredTps != null ? (
-                      <Badge variant="success" className="shrink-0 whitespace-nowrap font-mono text-[10px]">
-                        {measuredTps.toFixed(1)} t/s
-                      </Badge>
-                    ) : estSpeed?.known &&
-                      estSpeed.decode_tps_low != null &&
-                      estSpeed.decode_tps_high != null &&
-                      estSpeed.decode_tps_high > 0 ? (
-                      <Badge
-                        variant={estSpeed.bottleneck === "ram_offload_pcie" ? "warning" : "outline"}
-                        className="shrink-0 whitespace-nowrap font-mono text-[10px]"
-                      >
-                        ~{Math.round(estSpeed.decode_tps_low)}–{Math.round(estSpeed.decode_tps_high)} t/s
-                      </Badge>
-                    ) : null}
-                  </div>
-                </div>
-                <div className="dtile-aside space-y-1 text-[11px] text-muted-foreground">
-                  <div className="flex items-center justify-between gap-2">
-                    <span>Keep-alive</span>
-                    <span className="font-mono text-foreground tabular-nums whitespace-nowrap">
-                      {!hasSession
-                        ? "Standby"
-                        : state.keepalive.latency_ms != null
-                        ? `${state.keepalive.latency_ms} ms (${state.keepalive.ping_count})`
-                        : state.tunnel.running
-                        ? "Tunnel up"
-                        : "Probing"}
-                    </span>
-                  </div>
-                  {estSpeed?.known && estSpeed.note ? (
-                    <div className="truncate text-[10px] text-muted-foreground" title={estSpeed.note}>
-                      {estSpeed.note}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
+        {/* Tile 4: Runtime & Speed */}
+        <FocusTile data-tile="runtime" label="Runtime">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="font-medium truncate">Runtime</span>
+              {hasSession && measuredTps != null ? (
+                <Gauge className="h-3.5 w-3.5 shrink-0 text-success" />
+              ) : (
+                <Zap className="h-3.5 w-3.5 shrink-0 opacity-70" />
+              )}
             </div>
-          </>
-        )}
-      </DynamicTileRow>
+            <div className="mt-1 flex items-center justify-between gap-1.5 min-w-0">
+              <span className="text-xl font-semibold tabular-nums truncate">
+                {hasSession ? formatDuration(state.remote.vm?.uptime_sec) : "Standby"}
+              </span>
+              {hasSession && measuredTps != null ? (
+                <Badge variant="success" className="focus-aside shrink-0 whitespace-nowrap font-mono text-[10px]">
+                  {measuredTps.toFixed(1)} t/s
+                </Badge>
+              ) : estSpeed?.known &&
+                estSpeed.decode_tps_low != null &&
+                estSpeed.decode_tps_high != null &&
+                estSpeed.decode_tps_high > 0 ? (
+                <Badge
+                  variant={estSpeed.bottleneck === "ram_offload_pcie" ? "warning" : "outline"}
+                  className="focus-aside shrink-0 whitespace-nowrap font-mono text-[10px]"
+                >
+                  ~{Math.round(estSpeed.decode_tps_low)}–{Math.round(estSpeed.decode_tps_high)} t/s
+                </Badge>
+              ) : null}
+            </div>
+          </div>
+          <FocusTileDetails className="space-y-1 text-[11px] text-muted-foreground">
+            <div className="flex items-center justify-between gap-2">
+              <span>Keep-alive</span>
+              <span className="font-mono text-foreground tabular-nums whitespace-nowrap">
+                {!hasSession
+                  ? "Standby"
+                  : state.keepalive.latency_ms != null
+                  ? `${state.keepalive.latency_ms} ms (${state.keepalive.ping_count})`
+                  : state.tunnel.running
+                  ? "Tunnel up"
+                  : "Probing"}
+              </span>
+            </div>
+            {estSpeed?.known && estSpeed.note ? (
+              <div className="truncate text-[10px] text-muted-foreground" title={estSpeed.note}>
+                {estSpeed.note}
+              </div>
+            ) : null}
+          </FocusTileDetails>
+        </FocusTile>
+      </FocusTileRow>
 
       {/* Stable 7 / 5 Workspace (no heavy text re-wrapping lag during pointer motion) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <Card className="lg:col-span-7">
           <CardHeader className="flex-row items-center justify-between space-y-0 pb-3.5">
-            <CardTitle>Client Integration</CardTitle>
+            <CardTitle className="flex items-center gap-2.5">
+              <CardIcon icon={Cable} />
+              Client Integration
+            </CardTitle>
             {env.has_vllm_api_key ? (
               <Badge variant="success" className="shrink-0 whitespace-nowrap text-[11px]">
                 <ShieldCheck className="h-3 w-3" />
@@ -957,6 +1033,7 @@ export function OverviewTab({
                 <TabsList className="flex-wrap h-auto">
                   <TabsTrigger value="setup">Setup Guide</TabsTrigger>
                   <TabsTrigger value="curl">cURL</TabsTrigger>
+                  <TabsTrigger value="python">Python</TabsTrigger>
                   <TabsTrigger
                     value="quicktest"
                     disabled={!isReady}
@@ -967,26 +1044,31 @@ export function OverviewTab({
                 </TabsList>
                 {!isReady ? (
                   <span className="text-[11px] text-muted-foreground">
-                    Quick Test activates once runtime is online
+                    Available once online
                   </span>
                 ) : null}
               </div>
 
               <TabsContent value="setup">
-                <div className="rounded-lg border border-border bg-muted/30 p-3.5 text-xs space-y-2 text-muted-foreground leading-relaxed">
-                  <div>
-                    <strong className="text-foreground">1. Provider:</strong> OpenAI-Compatible API (Roo Code, Cursor, Continue, Open WebUI, or any OpenAI SDK)
-                  </div>
-                  <div>
-                    <strong className="text-foreground">2. Endpoint &amp; Model:</strong> Paste the Base URL above and set Model ID to{" "}
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{servedAlias}</code>.
-                  </div>
-                  <div>
-                    <strong className="text-foreground">3. Auth &amp; Capacity:</strong> Enable{" "}
-                    <span className="text-foreground font-medium">Streaming</span>, pass{" "}
-                    <code className="font-mono text-foreground">VLLM_API_KEY</code> if set ({config.max_model_len.toLocaleString()} ctx · {config.max_num_seqs} concurrent sessions).
-                  </div>
-                </div>
+                <dl className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-baseline gap-x-4 gap-y-2 rounded-lg border border-border bg-muted/30 px-4 py-3 text-xs leading-relaxed sm:grid-cols-[4.5rem_minmax(0,max-content)_minmax(0,1fr)]">
+                  {setupRows.map(({ label, value, note, noteTitle }) => (
+                    <div key={label} className="contents">
+                      <dt className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
+                      <dd className="min-w-0 max-w-[16rem] truncate font-mono text-foreground" title={value}>
+                        {value}
+                      </dd>
+                      <dd
+                        className={cn(
+                          "col-start-2 -mt-1.5 min-w-0 text-muted-foreground sm:col-start-auto sm:mt-0",
+                          noteTitle && "cursor-help underline decoration-dotted decoration-muted-foreground/40 underline-offset-4"
+                        )}
+                        title={noteTitle}
+                      >
+                        {note}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
               </TabsContent>
 
               <TabsContent value="curl">
@@ -1001,6 +1083,19 @@ export function OverviewTab({
                     </button>
                   </ActionTooltip>
                   <pre className="leading-relaxed pr-14">{curlSnippet}</pre>
+                </div>
+              </TabsContent>
+
+              <TabsContent value="python">
+                <div className="relative rounded-lg border border-border bg-zinc-950 p-3.5 font-mono text-[11px] text-zinc-200 overflow-x-auto">
+                  <button
+                    type="button"
+                    onClick={() => copyValue("python", pythonSnippet, "Python example")}
+                    className="absolute right-2.5 top-2.5 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    {copiedKey === "python" ? "Copied" : "Copy"}
+                  </button>
+                  <pre className="leading-relaxed pr-14">{pythonSnippet}</pre>
                 </div>
               </TabsContent>
 
@@ -1108,11 +1203,14 @@ export function OverviewTab({
 
         <Card className="lg:col-span-5 flex flex-col">
           <CardHeader className="flex-row items-center justify-between space-y-0 pb-3.5">
-            <CardTitle>Activity Feed</CardTitle>
+            <CardTitle className="flex items-center gap-2.5">
+              <CardIcon icon={Activity} />
+              Activity Feed
+            </CardTitle>
             <ActionTooltip content="Force an immediate sync of Colab sessions, Compute Unit balance, and GPU status">
-              <Button size="sm" variant="ghost" onClick={onRefresh}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                Sync
+              <Button size="sm" variant="ghost" className="-my-2" disabled={busyAction !== null || syncing} onClick={onRefresh}>
+                <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
+                {syncing ? "Syncing..." : "Sync"}
               </Button>
             </ActionTooltip>
           </CardHeader>
@@ -1121,7 +1219,7 @@ export function OverviewTab({
               <Empty
                 icon={Terminal}
                 title="No recent runtime transitions"
-                description="Launch a runtime or click Sync to stream live Colab allocation and engine events."
+                description="Events appear after a launch or Sync."
                 className="flex-1 min-h-[180px]"
               />
             ) : (

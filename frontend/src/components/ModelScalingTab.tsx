@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Boxes,
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
@@ -60,11 +61,11 @@ import { cn } from "@/lib/utils";
 import { AdvancedCommandEditor } from "@/components/AdvancedCommandEditor";
 import { ColabOAuthDialog } from "@/components/ColabOAuthDialog";
 import { CostGuardPanel, clampNum } from "@/components/CostGuardPanel";
+import { HostBudgets } from "@/components/HostBudgets";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { DynamicTileRow } from "@/components/ui/dynamic-tile";
+import { Card, CardContent, CardHeader, CardIcon, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -140,17 +141,91 @@ function buildPreviewReqKey(params: {
   return JSON.stringify(params);
 }
 
+type EngineSideEffects = Partial<Record<"modelSubpath" | "gpuChain" | "manualSeqs", { before: string; after: string }>>;
+
+type SavedFieldsInput = {
+  engine: EngineId;
+  model: string;
+  modelSubpath: string;
+  ggufFile: string;
+  ggufQuant: string;
+  mmprojFile: string;
+  enableVision: boolean;
+  servedName: string;
+  maxLen: number;
+  autoConcurrency: boolean;
+  seqsText: string;
+  enableRamOffload: boolean;
+  gpuChain: GpuTier[];
+  modelMetaKey: string;
+  extraVllm: string;
+  extraSglang: string;
+  extraLlama: string;
+  extraPolystrata: string;
+  autostart: boolean;
+  autoPing: boolean;
+  autoStopFloor: boolean;
+  minCuFloorText: string;
+  idleStopEnabled: boolean;
+  idleStopMinutesText: string;
+  maxSessionHoursText: string;
+  maxSessionCuSpendText: string;
+};
+
+/**
+ * What Save would persist, normalized the same way saveConfiguration does (engine-irrelevant fields
+ * dropped, numbers clamped, GPU chain filtered). Comparing two of these tells whether the form really
+ * differs from the saved config, so clicking around and back does not count as an edit.
+ */
+function savedFieldsSignature(f: SavedFieldsInput, allowMidGpus: boolean): string {
+  const gguf = f.engine === "llama_cpp" || f.engine === "polystrata";
+  const seqLimit = f.engine === "polystrata" ? 16 : f.engine === "llama_cpp" ? 32 : 64;
+  const highOnly = f.gpuChain.filter((g) => g === "G4" || g === "H100" || g === "A100");
+  const chain = gguf || allowMidGpus ? f.gpuChain : highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
+  return JSON.stringify([
+    f.engine,
+    f.model.trim(),
+    f.modelSubpath.trim().replace(/\/+$/, ""),
+    gguf ? f.ggufFile.trim() : "",
+    gguf ? f.ggufQuant.trim() : "",
+    gguf && f.enableVision ? f.mmprojFile : "",
+    gguf ? f.enableVision : false,
+    f.servedName.trim(),
+    f.maxLen,
+    f.autoConcurrency,
+    f.autoConcurrency ? null : clampNum(f.seqsText, 1, 1, seqLimit, true),
+    f.enableRamOffload,
+    chain.join(","),
+    f.modelMetaKey,
+    f.extraVllm.trim(),
+    f.extraSglang.trim(),
+    f.extraLlama.trim(),
+    f.extraPolystrata.trim(),
+    f.autostart,
+    f.autoPing,
+    f.autoStopFloor,
+    clampNum(f.minCuFloorText, 15, 0, 100000),
+    f.idleStopEnabled,
+    clampNum(f.idleStopMinutesText, 30, 5, 720, true),
+    clampNum(f.maxSessionHoursText, 0, 0, 24),
+    clampNum(f.maxSessionCuSpendText, 0, 0, 1000),
+  ]);
+}
+
 export function ModelScalingTab({
   snapshot,
   onSaved,
   onDirtyChange,
   onRestartEngine,
+  deploying = false,
   onToast,
 }: {
   snapshot: AppSnapshot;
   onSaved: () => Promise<void> | void;
   onDirtyChange?: (dirty: boolean) => void;
   onRestartEngine: () => Promise<void> | void;
+  /** A live engine (re)deploy is still running server-side. */
+  deploying?: boolean;
   onToast: (msg: string, variant?: ToastVariant) => void;
 }) {
   const { config, state } = snapshot;
@@ -211,6 +286,9 @@ export function ModelScalingTab({
   // Dynamic concurrency preview
   const [preview, setPreview] = useState<ConcurrencyResult>(snapshot.concurrency);
   const [saving, setSaving] = useState(false);
+  // Synchronous guard: `saving` only flips after async launch-command validation, so fast double clicks slip past it.
+  const savingRef = useRef(false);
+  const [savingAction, setSavingAction] = useState<"save" | "apply" | null>(null);
 
   // Collapsible Advanced Configurator & Safe Launch Command Editor state
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -246,8 +324,7 @@ export function ModelScalingTab({
         config.extra_sglang_args ?? "",
         config.extra_llama_args ?? "",
         config.extra_polystrata_args ?? "",
-        config.model_meta?.model_id ?? "",
-        config.model_meta?.selected_gguf_quant ?? "",
+        computeModelMetaKey(config.model_meta ?? null),
         config.autostart,
         config.auto_ping_enabled,
         config.auto_stop_on_floor,
@@ -319,11 +396,8 @@ export function ModelScalingTab({
     setCommandStatus("idle");
     setCommandError(null);
     setFormDirty(false);
+    engineSideEffectsRef.current = {};
   }, [config]);
-
-  useEffect(() => {
-    onDirtyChange?.(formDirty);
-  }, [formDirty, onDirtyChange]);
 
   useEffect(() => {
     return () => {
@@ -332,12 +406,6 @@ export function ModelScalingTab({
   }, [onDirtyChange]);
 
   const lastSyncedSigRef = useRef<string>(serverConfigSig);
-  useEffect(() => {
-    if (formDirty || saving) return;
-    if (serverConfigSig === lastSyncedSigRef.current) return;
-    lastSyncedSigRef.current = serverConfigSig;
-    restoreFromConfig();
-  }, [serverConfigSig, formDirty, saving, restoreFromConfig]);
 
   useEffect(() => {
     if (snapshot.allowed_launch_args && !schema) {
@@ -393,6 +461,8 @@ export function ModelScalingTab({
   );
 
   const activeModelMetaRef = useRef<ModelInspection | null>(activeModelMeta);
+  // Values an engine switch replaced, so switching back can restore them (see handleEngineChange).
+  const engineSideEffectsRef = useRef<EngineSideEffects>({});
   activeModelMetaRef.current = activeModelMeta;
   const autoConcurrencyRef = useRef<boolean>(autoConcurrency);
   autoConcurrencyRef.current = autoConcurrency;
@@ -583,6 +653,93 @@ export function ModelScalingTab({
 
   const previewAllowsMidGpus =
     (preview.by_gpu?.L4 ?? 0) > 0 || (preview.by_gpu?.T4 ?? 0) > 0;
+  const savedModelMetaKey = useMemo(() => {
+    const m = config.model_meta ?? null;
+    if (!m || m.model_id.trim().toLowerCase() !== config.model.trim().toLowerCase()) return "";
+    return computeModelMetaKey(m);
+  }, [config.model_meta, config.model]);
+  // Dirty only while the form would save something different from the stored config.
+  const savedSig = useMemo(
+    () =>
+      savedFieldsSignature(
+        {
+          engine: config.engine || "vllm",
+          model: config.model,
+          modelSubpath: config.model_subpath || "",
+          ggufFile: config.gguf_file || "",
+          ggufQuant: config.gguf_quant || "",
+          mmprojFile: config.mmproj_file || "",
+          enableVision: Boolean(config.enable_vision),
+          servedName: config.served_model_name,
+          maxLen: config.max_model_len,
+          autoConcurrency: config.auto_concurrency,
+          seqsText: String(config.max_num_seqs),
+          enableRamOffload: Boolean(config.enable_ram_offload),
+          gpuChain: parseGpuChain(config.gpu_chain),
+          modelMetaKey: savedModelMetaKey,
+          extraVllm: config.extra_vllm_args ?? DEFAULT_EXTRA_VLLM_ARGS,
+          extraSglang: config.extra_sglang_args ?? DEFAULT_EXTRA_SGLANG_ARGS,
+          extraLlama: config.extra_llama_args ?? DEFAULT_EXTRA_LLAMA_ARGS,
+          extraPolystrata: config.extra_polystrata_args ?? DEFAULT_EXTRA_POLYSTRATA_ARGS,
+          autostart: config.autostart,
+          autoPing: config.auto_ping_enabled,
+          autoStopFloor: config.auto_stop_on_floor,
+          minCuFloorText: String(config.min_cu_floor ?? 15),
+          idleStopEnabled: Boolean(config.idle_stop_enabled),
+          idleStopMinutesText: String(config.idle_stop_minutes ?? 30),
+          maxSessionHoursText: String(config.max_session_hours ?? 0),
+          maxSessionCuSpendText: String(config.max_session_cu_spend ?? 0),
+        },
+        previewAllowsMidGpus
+      ),
+    [config, previewAllowsMidGpus, savedModelMetaKey]
+  );
+  const formSig = savedFieldsSignature(
+    {
+      engine,
+      model,
+      modelSubpath,
+      ggufFile,
+      ggufQuant,
+      mmprojFile,
+      enableVision,
+      servedName,
+      maxLen,
+      autoConcurrency,
+      seqsText: manualSeqsText,
+      enableRamOffload,
+      gpuChain,
+      modelMetaKey,
+      extraVllm: extraVllmArgs,
+      extraSglang: extraSglangArgs,
+      extraLlama: extraLlamaArgs,
+      extraPolystrata: extraPolystrataArgs,
+      autostart,
+      autoPing,
+      autoStopFloor,
+      minCuFloorText,
+      idleStopEnabled,
+      idleStopMinutesText,
+      maxSessionHoursText,
+      maxSessionCuSpendText,
+    },
+    previewAllowsMidGpus
+  );
+  const customCommandChanged =
+    commandDirty && launchCommandText.trim() !== (snapshot.launch_command_preview || "").trim();
+  const isDirty = formDirty && (customCommandChanged || formSig !== savedSig);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (isDirty || saving) return;
+    if (serverConfigSig === lastSyncedSigRef.current) return;
+    lastSyncedSigRef.current = serverConfigSig;
+    restoreFromConfig();
+  }, [serverConfigSig, isDirty, saving, restoreFromConfig]);
+
   const showMidGpuTiers =
     engine === "llama_cpp" ||
     engine === "polystrata" ||
@@ -953,7 +1110,28 @@ export function ModelScalingTab({
     setCommandStatus("idle");
     setCommandError(null);
     const meta = activeModelMetaRef.current;
-    if (nextEngine === "llama_cpp" || nextEngine === "polystrata") {
+    const stash = engineSideEffectsRef.current;
+    // Undo an earlier engine's side effect once it no longer applies, unless the field was edited since.
+    const undo = (key: keyof EngineSideEffects, applies: boolean, current: string, restore: (v: string) => void) => {
+      const entry = stash[key];
+      if (!entry || applies) return;
+      if (entry.after === current) restore(entry.before);
+      delete stash[key];
+    };
+    // Apply a side effect and remember what it replaced (only the first time, so the original survives hops).
+    const apply = (key: keyof EngineSideEffects, before: string, after: string, set: (v: string) => void) => {
+      if (before === after) return;
+      stash[key] = { before: stash[key]?.before ?? before, after };
+      set(after);
+    };
+    const nextGguf = nextEngine === "llama_cpp" || nextEngine === "polystrata";
+    const chainKey = gpuChain.join(",");
+
+    undo("modelSubpath", !nextGguf, modelSubpathRef.current, setModelSubpath);
+    undo("gpuChain", !nextGguf, chainKey, (v) => setGpuChain(v.split(",") as GpuTier[]));
+    undo("manualSeqs", nextEngine === "polystrata", manualSeqsText, setManualSeqsText);
+
+    if (nextGguf) {
       if (meta && meta.gguf_quants.length > 0 && !ggufFileRef.current) {
         const chosen =
           meta.gguf_quants.find((q) => q.quant === meta.selected_gguf_quant) || meta.gguf_quants[0];
@@ -967,19 +1145,17 @@ export function ModelScalingTab({
       if (variants.length > 0) {
         const cur = modelSubpathRef.current.trim().replace(/\/+$/, "").toLowerCase();
         if (!variants.some((v) => v.path.toLowerCase() === cur)) {
-          setModelSubpath(variants[0].path);
+          apply("modelSubpath", modelSubpathRef.current, variants[0].path, setModelSubpath);
         }
       }
-      setGpuChain((prev) => {
-        const highOnly = prev.filter((g) => g === "G4" || g === "H100" || g === "A100");
-        return highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
-      });
+      // vLLM / SGLang chains hold 80 GB-class GPUs only.
+      const highOnly = gpuChain.filter((g) => g === "G4" || g === "H100" || g === "A100");
+      const nextChain: GpuTier[] = highOnly.length > 0 ? highOnly : ["G4", "H100", "A100"];
+      apply("gpuChain", chainKey, nextChain.join(","), (v) => setGpuChain(v.split(",") as GpuTier[]));
     }
     if (nextEngine === "polystrata") {
-      setManualSeqsText((prev) => {
-        const parsed = Number.parseInt(prev, 10);
-        return Number.isFinite(parsed) && parsed > 16 ? "16" : prev;
-      });
+      const parsed = Number.parseInt(manualSeqsText, 10);
+      if (Number.isFinite(parsed) && parsed > 16) apply("manualSeqs", manualSeqsText, "16", setManualSeqsText);
     }
   }
 
@@ -990,7 +1166,14 @@ export function ModelScalingTab({
         if (prev.length <= 1) return prev;
         return prev.filter((g) => g !== tier);
       }
-      return [...prev, tier];
+      // Re-enabling a GPU puts it back where the saved order had it (after its saved predecessor),
+      // so unticking and ticking again is a true revert rather than a reorder.
+      const saved = parseGpuChain(config.gpu_chain);
+      const savedIdx = saved.indexOf(tier);
+      if (savedIdx < 0) return [...prev, tier];
+      const anchor = saved.slice(0, savedIdx).reverse().find((g) => prev.includes(g));
+      const at = anchor ? prev.indexOf(anchor) + 1 : 0;
+      return [...prev.slice(0, at), tier, ...prev.slice(at)];
     });
   }
 
@@ -1114,6 +1297,18 @@ export function ModelScalingTab({
   }
 
   async function handleSave(andRestart: boolean) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSavingAction(andRestart ? "apply" : "save");
+    try {
+      await saveConfiguration(andRestart);
+    } finally {
+      savingRef.current = false;
+      setSavingAction(null);
+    }
+  }
+
+  async function saveConfiguration(andRestart: boolean) {
     if (commandStatus === "invalid") {
       onToast("Fix or reset the invalid launch command before saving.", "error");
       return;
@@ -1332,7 +1527,10 @@ export function ModelScalingTab({
       <Card>
         <CardHeader className="pb-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle>Inference Engine &amp; Model Checkpoint</CardTitle>
+            <CardTitle className="flex items-center gap-2.5">
+              <CardIcon icon={Boxes} />
+              Engine &amp; Model
+            </CardTitle>
             <Badge variant="outline" className="font-mono text-[11px]">
               {engineAliasFlag} {servedName || DEFAULT_SERVED_MODEL_NAME}
             </Badge>
@@ -1341,64 +1539,56 @@ export function ModelScalingTab({
         <CardContent className="space-y-5">
           <div className="space-y-2">
             <Label>Inference Engine</Label>
-            <DynamicTileRow
-              count={ENGINE_OPTIONS.length}
-              expandedWeight={1.85}
-              compressedWeight={0.68}
-              role="radiogroup"
-              aria-label="Inference Engine"
-              data-dynamic-tiles="engines"
-            >
-              {(_active, tileProps) =>
-                ENGINE_OPTIONS.map((opt, idx) => {
-                  const active = engine === opt.id;
-                  const engineDetail =
-                    opt.id === "vllm"
-                      ? "FP8 / Safetensors · --cpu-offload-gb & Qwen4 nightly"
-                      : opt.id === "sglang"
-                      ? "RadixAttention (Py3.12 venv) · HiCache KV offload"
-                      : opt.id === "polystrata"
-                      ? "Tiered GPU/RAM GGUF · Strata-Poly & --basinkv"
-                      : "Quantized GGUF CUDA · -ngl & MoE CPU offload";
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      data-tile={`engine-${opt.id}`}
-                      {...tileProps(idx)}
-                      onClick={() => handleEngineChange(opt.id)}
-                      className={`dtile-card text-left rounded-xl border px-3.5 py-2.5 xl:h-[54px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                        active
-                          ? "border-emerald-500/60 bg-emerald-500/8 ring-1 ring-emerald-500/25"
-                          : "border-border bg-muted/20 hover:bg-muted/40"
-                      }`}
-                    >
-                      <div className="dtile-split">
-                        <div className="dtile-main flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-foreground truncate">{opt.title}</span>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <Badge variant={active ? "success" : "outline"} className="whitespace-nowrap text-[10px]">
-                              {opt.badge}
-                            </Badge>
-                            {active ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : null}
-                          </div>
-                        </div>
-                        <div className="dtile-aside text-[11px] text-muted-foreground leading-tight line-clamp-2">
-                          {engineDetail}
+            <div role="radiogroup" aria-label="Inference Engine" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {ENGINE_OPTIONS.map((opt) => {
+                const active = engine === opt.id;
+                const engineDetail =
+                  opt.id === "vllm"
+                    ? "Fastest for FP8 checkpoints"
+                    : opt.id === "sglang"
+                    ? "Prefix cache, KV offload to RAM"
+                    : opt.id === "polystrata"
+                    ? "GGUF split across GPU and RAM"
+                    : "Quantized GGUF, CPU offload";
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-tile={`engine-${opt.id}`}
+                    onClick={() => handleEngineChange(opt.id)}
+                    className={`min-w-0 text-left rounded-xl border px-3.5 py-2.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      active
+                        ? "border-success-border bg-success-soft ring-1 ring-success-border"
+                        : "border-border bg-muted/20 hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex h-full min-w-0 flex-col gap-1.5">
+                      <div className="min-w-0 flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground truncate">{opt.title}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Badge variant={active ? "success" : "outline"} className="whitespace-nowrap text-[10px]">
+                            {opt.badge}
+                          </Badge>
+                          {active ? <Check className="h-3.5 w-3.5 text-success" /> : null}
                         </div>
                       </div>
-                    </button>
-                  );
-                })
-              }
-            </DynamicTileRow>
+                      <div className="min-w-0 text-[11px] text-muted-foreground leading-tight line-clamp-2">
+                        {engineDetail}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             <div className="space-y-1.5 lg:col-span-5">
-              <Label htmlFor="served-name-input">Client-Facing Model Alias</Label>
+              <div className="flex min-h-6 items-center">
+                <Label htmlFor="served-name-input">Client-Facing Model Alias</Label>
+              </div>
               <Input
                 id="served-name-input"
                 className="font-mono"
@@ -1413,7 +1603,7 @@ export function ModelScalingTab({
             </div>
 
             <div className="space-y-1.5 lg:col-span-7">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-h-6 flex-wrap items-center justify-between gap-2">
                 <Label htmlFor="custom-hf-input">HuggingFace Repository (org/repo)</Label>
                 {!isGgufEngine && model.trim() !== DEFAULT_MODEL_ID ? (
                   <button
@@ -1464,7 +1654,7 @@ export function ModelScalingTab({
                     ) : (
                       <Search className="h-3.5 w-3.5" />
                     )}
-                    Verify Model
+                    {inspecting ? "Verifying..." : "Verify Model"}
                   </Button>
                 </ActionTooltip>
               </div>
@@ -1836,8 +2026,10 @@ export function ModelScalingTab({
         <CardHeader className="pb-4">
           <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <Calculator className="size-4 shrink-0 text-success" />
-              <CardTitle>Dynamic VRAM &amp; Concurrency Calculator</CardTitle>
+              <CardTitle className="flex items-center gap-2.5">
+                <CardIcon icon={Calculator} />
+                VRAM &amp; Concurrency
+              </CardTitle>
               {isPreviewKnown ? (
                 <Badge variant="outline" className="hidden sm:inline-flex font-mono text-[10px]">
                   {preview.gpu_tier} · {preview.kv_dtype_label}
@@ -1887,16 +2079,16 @@ export function ModelScalingTab({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col gap-0.5">
               <div id="context-window-label" className="text-xs font-medium">
-                Context Window per Session
+                Context per session
               </div>
               <div className="text-xs text-muted-foreground">
                 {isPreviewKnown && preview.kv_per_session_gib != null
                   ? engine === "llama_cpp"
-                    ? `llama-server shares --ctx-size across --parallel slots via Unified KV Cache (~${preview.kv_per_session_gib} GiB per full-length slot; 1M total token cap).`
+                    ? `~${preview.kv_per_session_gib} GiB KV per slot · shared unified cache`
                     : engine === "polystrata"
-                    ? `PolyStrata reserves ~${preview.kv_per_session_gib} GiB KV cache per full-length slot across --parallel slots (max 16).`
-                    : `Each session reserves ${preview.kv_per_session_gib} GiB of KV cache at full length.`
-                  : "Per-session KV size will appear once the model architecture is verified on HuggingFace."}
+                    ? `~${preview.kv_per_session_gib} GiB KV per slot · max 16 slots`
+                    : `${preview.kv_per_session_gib} GiB KV per session`
+                  : "Verify the model to see KV size."}
               </div>
             </div>
             <ToggleGroup
@@ -1930,7 +2122,7 @@ export function ModelScalingTab({
               <div className="text-xs font-semibold text-foreground">VRAM Breakdown Unavailable</div>
               <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
                 {preview.unknown_reason ||
-                  "Click Verify Model next to the repository field above to compute exact VRAM, KV cache, and concurrency."}
+                  "Verify the model above to size VRAM and concurrency."}
               </p>
             </div>
           ) : (
@@ -1991,6 +2183,14 @@ export function ModelScalingTab({
                   </span>
                 </div>
               </div>
+
+              <HostBudgets
+                ramOffload={preview.ram_offload}
+                offloadEnabled={enableRamOffload}
+                liveVm={snapshot.state.sessions.length > 0 ? snapshot.state.remote?.vm ?? null : null}
+                modelFilesGib={preview.total_model_weights_gib ?? preview.weights_gib ?? null}
+                ggufEngine={engine === "llama_cpp" || engine === "polystrata"}
+              />
             </div>
           )}
 
@@ -1999,11 +2199,11 @@ export function ModelScalingTab({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 font-medium text-foreground">
                 <Cpu className="h-3.5 w-3.5 text-muted-foreground" />
-                GPU Assignment &amp; Eligibility
+                GPU order
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded-md border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                  Order: {gpuChain.join(" → ")}
+                  {gpuChain.join(" → ")}
                 </span>
                 <Badge variant={tierBadge.variant}>{tierBadge.label}</Badge>
               </div>
@@ -2141,7 +2341,7 @@ export function ModelScalingTab({
                 <HardDrive className="size-3.5 shrink-0 text-muted-foreground" />
                 <Label htmlFor="ram-offload-switch" className="text-sm font-medium cursor-pointer">
                   {!ramOffload || ramOffload.supported === "unknown"
-                    ? "Host RAM Offload (verify model first)"
+                    ? "Host RAM Offload"
                     : ramOffload.supported === false
                     ? "Host RAM Offload: Not Supported"
                     : "Host RAM Offload"}
@@ -2185,13 +2385,12 @@ export function ModelScalingTab({
                 </ActionTooltip>
               </div>
             </div>
-            <p className="text-xs text-muted-foreground leading-relaxed">
-              {ramOffload?.reason ||
-                "Verify this custom model on HuggingFace to determine whether host RAM offload is supported."}
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              {ramOffload?.reason || "Verify the model to check support."}
             </p>
             {enableRamOffload && ramOffload?.supported === true && ramOffload.needed && ramOffload.fits_with_offload === false ? (
               <p className="text-[11px] text-warning">
-                Required offload exceeds 75% of detected host RAM; lower context length or choose a smaller quant.
+                Needs over 75% of host RAM. Lower context or pick a smaller quant.
               </p>
             ) : null}
           </div>
@@ -2245,10 +2444,10 @@ export function ModelScalingTab({
                     />
                   </div>
                 </div>
-                <p className="text-xs text-muted-foreground leading-relaxed">
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
                   {noMmprojInRepo
-                    ? "This repository has no mmproj .gguf projector file and will run text-only."
-                    : `Downloads the repository's mmproj projector for ${engineLabel}. Runs on CPU below 20 GiB VRAM (e.g. T4) and on GPU for 24 GB+ cards.`}
+                    ? "No projector in this repo. Runs text-only."
+                    : `Adds ${engineLabel}. On CPU under 20 GiB VRAM.`}
                 </p>
                 {enableVision && mmprojList.length > 1 ? (
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -2281,19 +2480,19 @@ export function ModelScalingTab({
             <div className="flex flex-col gap-0.5 min-w-0">
               <Label htmlFor="auto-concurrency-switch" className="text-sm font-medium cursor-pointer">
                 {isPreviewKnown && preview.recommended_seqs != null
-                  ? `Auto-calculate max concurrent users (${preview.recommended_seqs} default on ${preview.gpu_tier})`
-                  : "Manual max concurrent users"}
+                  ? "Concurrent users"
+                  : "Concurrent users (manual)"}
               </Label>
               <div className="text-xs text-muted-foreground">
                 {isPreviewKnown
-                  ? `Automatically tunes ${
+                  ? `Auto: ${preview.recommended_seqs ?? "?"} on ${preview.gpu_tier} · sets ${
                       isGgufEngine
                         ? "--parallel"
                         : engine === "sglang"
                         ? "--max-running-requests"
                         : "--max-num-seqs"
-                    } for the assigned Colab GPU.`
-                  : "Model VRAM budget is unverified. Set concurrency manually or verify the model on HuggingFace above."}
+                    }`
+                  : "Verify the model to enable auto sizing."}
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 shrink-0">
@@ -2434,7 +2633,7 @@ export function ModelScalingTab({
         data-sticky-save-bar="true"
         className={cn(
           "sticky bottom-3 z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-md shadow-lg transition-colors sm:flex-row sm:items-center sm:justify-between",
-          formDirty
+          isDirty
             ? "border-warning-border bg-card-elevated/95"
             : "border-border bg-card/90"
         )}
@@ -2445,23 +2644,23 @@ export function ModelScalingTab({
               <AlertTriangle className="size-3.5 shrink-0" />
               Resolve or reset the invalid launch command before saving.
             </span>
-          ) : formDirty ? (
+          ) : isDirty ? (
             <span className="flex items-center gap-2 text-warning font-medium">
               <span className="size-2 shrink-0 rounded-full bg-warning animate-pulse motion-reduce:animate-none" />
-              Unsaved configuration changes
+              Unsaved changes
             </span>
           ) : (
-            <span className="text-muted-foreground">Configuration synced with PostgreSQL</span>
+            <span className="text-muted-foreground">All changes saved</span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
-          {formDirty ? (
+          {isDirty ? (
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              disabled={saving}
+              disabled={saving || savingAction !== null}
               onClick={() => {
                 restoreFromConfig();
                 onToast("Discarded unsaved configuration changes.", "warning");
@@ -2482,11 +2681,11 @@ export function ModelScalingTab({
             <Button
               size="sm"
               variant={hasLiveSession ? "secondary" : "default"}
-              disabled={saving || commandStatus === "invalid"}
+              disabled={saving || savingAction !== null || commandStatus === "invalid"}
               onClick={() => void handleSave(false)}
             >
-              {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
-              Save Configuration
+              {savingAction === "save" ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+              {savingAction === "save" ? "Saving..." : "Save Configuration"}
             </Button>
           </ActionTooltip>
           {hasLiveSession ? (
@@ -2502,11 +2701,15 @@ export function ModelScalingTab({
             >
               <Button
                 size="sm"
-                disabled={saving || !canApplyLive || commandStatus === "invalid"}
+                disabled={saving || savingAction !== null || deploying || !canApplyLive || commandStatus === "invalid"}
                 onClick={() => void handleSave(true)}
               >
-                <RotateCcw className="size-3.5" />
-                Save &amp; Apply to Live {engineDisplayShort}
+                {savingAction === "apply" || deploying ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3.5" />
+                )}
+                {savingAction === "apply" || deploying ? "Applying..." : <>Save &amp; Apply to Live {engineDisplayShort}</>}
               </Button>
             </ActionTooltip>
           ) : null}

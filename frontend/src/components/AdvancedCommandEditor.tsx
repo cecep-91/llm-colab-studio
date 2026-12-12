@@ -26,7 +26,7 @@ import { clampNum } from "@/components/CostGuardPanel";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardIcon, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -62,7 +62,7 @@ function FlagSelect({
   const selectVal = value === "" && emptySentinel ? emptySentinel : value;
   return (
     <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+      <FieldLabel htmlFor={id} label={label} />
       <Select
         value={selectVal}
         onValueChange={(v) => onChange(emptySentinel && v === emptySentinel ? "" : v)}
@@ -81,6 +81,24 @@ function FlagSelect({
         </SelectContent>
       </Select>
     </div>
+  );
+}
+
+/**
+ * Two-line field label: title on top, the trailing "(…)" part (flag, range or hint) in mono underneath.
+ * Every field gets both lines, so inputs in a row stay aligned however long a label is.
+ */
+function FieldLabel({ htmlFor, label }: { htmlFor: string; label: string }) {
+  const m = label.match(/^(.*?)\s*\(([^()]*)\)\s*$/);
+  const title = m ? m[1] : label;
+  const hint = m ? m[2] : "";
+  return (
+    <Label htmlFor={htmlFor} className="flex min-w-0 flex-col items-start gap-0.5" title={label}>
+      <span className="w-full truncate text-xs font-medium text-foreground">{title}</span>
+      <span className="w-full truncate font-mono text-[11px] font-normal text-muted-foreground">
+        {hint || "\u00a0"}
+      </span>
+    </Label>
   );
 }
 
@@ -140,7 +158,7 @@ function NumericFlagInput({
 
   return (
     <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+      <FieldLabel htmlFor={id} label={label} />
       <Input
         id={id}
         type="number"
@@ -338,7 +356,7 @@ function AdvancedCommandEditorBody({
               />
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="vllm-batched-tokens">Max Batched Tokens (optional)</Label>
+                <FieldLabel htmlFor="vllm-batched-tokens" label="Max Batched Tokens (optional)" />
                 <Input
                   id="vllm-batched-tokens"
                   type="number"
@@ -628,7 +646,7 @@ function AdvancedCommandEditorBody({
               />
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="poly-ram-experts">RAM Expert Budget MiB (--ram-experts-mib)</Label>
+                <FieldLabel htmlFor="poly-ram-experts" label="RAM Expert Budget MiB (--ram-experts-mib)" />
                 <Input
                   id="poly-ram-experts"
                   type="number"
@@ -648,7 +666,7 @@ function AdvancedCommandEditorBody({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="poly-vram-reserve">VRAM Reserve MiB (--vram-reserve-mib)</Label>
+                <FieldLabel htmlFor="poly-vram-reserve" label="VRAM Reserve MiB (--vram-reserve-mib)" />
                 <Input
                   id="poly-vram-reserve"
                   type="number"
@@ -668,7 +686,7 @@ function AdvancedCommandEditorBody({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="poly-threads">CPU Threads (--threads)</Label>
+                <FieldLabel htmlFor="poly-threads" label="CPU Threads (--threads)" />
                 <Input
                   id="poly-threads"
                   type="number"
@@ -1115,8 +1133,10 @@ export function AdvancedCommandEditor({
       <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-col gap-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" />
-            <CardTitle>Advanced Configurator &amp; Full Launch Command Editor</CardTitle>
+            <CardTitle className="flex items-center gap-2.5">
+              <CardIcon icon={SlidersHorizontal} />
+              Advanced Launch Command
+            </CardTitle>
             <Badge
               variant={commandStatus === "invalid" ? "danger" : commandDirty ? "warning" : "outline"}
               className="text-[10px]"
@@ -1128,9 +1148,7 @@ export function AdvancedCommandEditor({
                 : "Safe Allowlist"}
             </Badge>
           </div>
-          <CardDescription>
-            Fine-tune engine flags or directly edit the allowlisted launch command (zero shell execution).
-          </CardDescription>
+          <CardDescription className="pl-[38px]">Engine flags and the raw command. No shell.</CardDescription>
         </div>
         <ActionTooltip
           content={

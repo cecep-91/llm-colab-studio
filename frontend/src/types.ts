@@ -292,8 +292,17 @@ export interface AuditEntry {
   created_at: string;
 }
 
+/** User-submitted background actions still running on the server (from /api/state). */
+export interface PendingActions {
+  refresh: boolean;
+  ping: boolean;
+  deploy: boolean;
+  stop_session: boolean;
+}
+
 export interface AppSnapshot {
   viewer: { id: string; email: string; is_superuser: boolean };
+  pending_actions?: PendingActions;
   colab_installed: boolean;
   locked_precision: { id: string; label: string; kv_cache_dtype: string; min_vram_gb: number };
   curated_models: CuratedModel[];

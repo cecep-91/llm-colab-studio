@@ -1,4 +1,11 @@
-import type { AppSnapshot, EngineId } from "../types";
+import type { AppSnapshot, EngineId, PendingActions } from "../types";
+
+export const NO_PENDING_ACTIONS: PendingActions = Object.freeze({
+  refresh: false,
+  ping: false,
+  deploy: false,
+  stop_session: false,
+});
 
 export function hasActiveSession(snapshot: AppSnapshot): boolean {
   return snapshot.state.sessions.length > 0;

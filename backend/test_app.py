@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -4058,6 +4059,109 @@ class HardenedProxyCsrfAuthAndChatTests(unittest.TestCase):
                     ctrl.refresh_lock.release()
             finally:
                 _restore_tunnel_state(ctrl, prev_tunnel)
+
+
+class ActionFeedbackStateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _reset_all_rate_limits()
+
+    def test_pause_clears_queued_and_hold_phases_but_keeps_failure(self):
+        with _browser_client():
+            ctrl = get_controller()
+            prev_phase = ctrl.state["phase"]
+            try:
+                for stale in ("autostart_queued", "single_vm_guard_hold", "assigning_G4", "waiting_retry"):
+                    with ctrl.lock:
+                        ctrl.state["phase"] = stale
+                        ctrl.state["auto_enabled"] = True
+                    ctrl.set_auto_enabled(False)
+                    self.assertEqual(ctrl.state["phase"], "idle", stale)
+                with ctrl.lock:
+                    ctrl.state["phase"] = "deploy_failed"
+                ctrl.set_auto_enabled(False)
+                self.assertEqual(ctrl.state["phase"], "deploy_failed")
+            finally:
+                with ctrl.lock:
+                    ctrl.state["phase"] = prev_phase
+                    ctrl.state["auto_enabled"] = False
+
+    def test_pause_during_reconcile_never_requests_a_vm(self):
+        with _browser_client():
+            ctrl = get_controller()
+            with ctrl.lock:
+                ctrl.state["account"] = {"auth_provider": "oauth2", "email": "pause.race@example.com"}
+                ctrl.state["sessions"] = []
+                ctrl.state["usage"]["balance_cu"] = 100.0
+                ctrl._last_gpu_avail_ts = 0.0
+            with patch.object(
+                ctrl,
+                "_fetch_colab_user_info",
+                return_value={
+                    "subscriptionTier": "SUBSCRIPTION_TIER_PRO",
+                    "eligibleAccelerators": [{"variant": "VARIANT_GPU", "models": ["A100", "T4"]}],
+                },
+            ):
+                self.assertTrue(ctrl.refresh_gpu_availability(force=True)["can_launch"])
+            ctrl.set_auto_enabled(True)
+
+            reconcile_calls = {"n": 0}
+
+            def _reconcile_with_pause(_name):
+                reconcile_calls["n"] += 1
+                if reconcile_calls["n"] >= 2:  # the per-GPU recheck, right before `colab new`
+                    ctrl.set_auto_enabled(False)  # user clicks Pause while `colab sessions` runs
+                return "none", None
+
+            colab_calls: list[list[str]] = []
+
+            def _record_colab(args, **_kwargs):
+                colab_calls.append(list(args))
+                cp = MagicMock()
+                cp.returncode, cp.stdout, cp.stderr = 1, "", ""
+                return cp
+
+            try:
+                with patch.object(ctrl, "_reconcile_single_runtime", side_effect=_reconcile_with_pause), patch.object(
+                    ctrl, "_run_colab", side_effect=_record_colab
+                ):
+                    ctrl._attempt_assign_and_run_locked()
+                self.assertGreaterEqual(reconcile_calls["n"], 2)
+                self.assertEqual([c for c in colab_calls if c and c[0] == "new"], [])
+                self.assertEqual(ctrl.state["phase"], "idle")
+            finally:
+                ctrl.set_auto_enabled(False)
+                with ctrl.lock:
+                    ctrl.state["account"] = {}
+                    ctrl.state["usage"]["balance_cu"] = None
+                    ctrl.state["gpu_availability"] = ctrl._build_gpu_availability(
+                        checked=False, subscription_tier="UNLINKED", eligible_gpus=[], eligible_gpus_known=False
+                    )
+
+    def test_state_reports_inflight_background_actions(self):
+        from backend import app as app_module
+
+        with _browser_client() as client:
+            login = client.post(
+                "/api/auth/login",
+                data={"username": "admin@example.com", "password": "StrongTestPass!2026"},
+            )
+            self.assertIn(login.status_code, (200, 204))
+            ctrl = get_controller()
+            release = threading.Event()
+            with patch.object(ctrl, "_probe_and_keepalive", side_effect=lambda *_a, **_k: release.wait(5)):
+                idle = client.get("/api/state").json()["pending_actions"]
+                self.assertEqual(idle, {"refresh": False, "ping": False, "deploy": False, "stop_session": False})
+
+                started = client.post("/api/ping").json()
+                self.assertTrue(started["started"])
+                self.assertTrue(client.get("/api/state").json()["pending_actions"]["ping"])
+                self.assertTrue(client.post("/api/ping").json()["already_running"])
+
+                release.set()
+                with app_module._inflight_actions_lock:
+                    fut = app_module._inflight_actions["ping"]
+                fut.result(timeout=5)
+                self.assertFalse(client.get("/api/state").json()["pending_actions"]["ping"])
 
 
 class EncryptedKeyringAndOAuthRevokeTests(unittest.TestCase):

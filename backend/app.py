@@ -356,6 +356,16 @@ def _submit_background_action(
         return True, False
 
 
+PENDING_ACTION_KEYS = ("refresh", "ping", "deploy", "stop_session")
+
+
+def _pending_actions_snapshot() -> dict[str, bool]:
+    """User-submitted background actions still running, so the UI can keep their buttons busy."""
+    with _inflight_actions_lock:
+        futures = {key: _inflight_actions.get(key) for key in PENDING_ACTION_KEYS}
+    return {key: fut is not None and not fut.done() for key, fut in futures.items()}
+
+
 async def _periodic_db_prune_loop() -> None:
     while True:
         await asyncio.sleep(6 * 3600)
@@ -643,6 +653,7 @@ async def healthz():
 async def api_state(user: User = Depends(current_active_user)):
     ctrl = get_controller()
     snap = await asyncio.to_thread(ctrl.snapshot)
+    snap["pending_actions"] = _pending_actions_snapshot()
     snap["viewer"] = {"id": str(user.id), "email": user.email, "is_superuser": user.is_superuser}
     snap["audits"] = await _recent_audits(15)
     return snap
